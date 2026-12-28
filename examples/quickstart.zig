@@ -151,3 +151,19 @@ test "manifest" {
     // The tool covers its operations.
     try testing.expectEqual(.mutating, registry.tools[0].capabilities.?[0]);
 }
+
+test "projection" {
+    const projection = punch.projection;
+    const registry = comptime punch.registry.of(program);
+    var buffer: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    var out: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    const text = try projection.write(registry, .{ .format = .agents_md }, &buffer);
+    try testing.expect(std.mem.find(u8, text, "| `demo serve` | network, read_only | Serve a directory |") != null);
+
+    // For a `--check` flag: the code is 0 while the file is what `write` gives.
+    try testing.expectEqual(0, projection.gate(registry, .{ .format = .agents_md }, "AGENTS.md", text, &out).code);
+    // In a text written by hand, the commands and flags must exist.
+    const exit = projection.gateReferences(registry, "README.md", "Run `demo serve --prot 80`", &out);
+    try testing.expectEqual(1, exit.code);
+    try testing.expectEqualStrings("README.md:1:17: unknown flag: --prot\n", exit.text);
+}

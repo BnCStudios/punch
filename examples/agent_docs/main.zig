@@ -2,6 +2,8 @@
 //!
 //!     notes docs            writes both files
 //!     notes docs --check    fails when one of them, or the README, is out of date
+//!
+//! `zig build docs` and `zig build check-docs` run these.
 
 const std = @import("std");
 const punch = @import("punch");
@@ -21,6 +23,7 @@ const Command = union(enum) {
     list: struct {
         /// Notes to show at most
         limit: u16 = 20,
+        /// Which notes come first
         order: enum { newest, oldest } = .newest,
 
         pub const descriptions = punch.docs(@embedFile("main.zig"), "Command.list");
@@ -36,14 +39,21 @@ const Command = union(enum) {
     },
 
     pub const descriptions = punch.docs(@embedFile("main.zig"), "Command");
+    pub const capabilities = .{ .add = .{.mutating}, .list = .{.read_only}, .docs = .{.mutating} };
 };
 
-const registry = punch.registry.of(.{
+const program: punch.registry.Program = .{
     .name = "notes",
     .description = "Keeps short notes.",
     .Command = Command,
     .exit_codes = &.{.{ .code = 1, .description = "A file is out of date" }},
-});
+};
+
+const registry = punch.registry.of(program);
+
+comptime {
+    punch.manifest.assertDocumented(program);
+}
 
 const File = struct { name: []const u8, options: projection.Options };
 
@@ -55,7 +65,7 @@ const files = [_]File{
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var buffer: [punch.cli.MAX_USAGE_BYTES]u8 = undefined;
-    const command = switch (punch.cli.start(Command, "notes", args[1..], &buffer)) {
+    const command = switch (punch.manifest.start(program, args[1..], &buffer)) {
         .run => |command| command,
         .exit => |exit| {
             const file: std.Io.File = if (exit.code == 0) .stdout() else .stderr();

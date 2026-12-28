@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     for (args[1..], [_]bool{ false, true }) |path, allocates| {
         const program = try std.Io.Dir.cwd().readFileAlloc(init.io, path, arena, .limited(64 * 1024 * 1024));
         // The calls are in the program, so the symbols are those of punch.
-        for ([_][]const u8{ "## Exit codes", "flag of another command", "ends too early" }) |text| {
+        for ([_][]const u8{ "## Exit codes", "flag of another command", "ends too early", "\"schema_version\":1" }) |text| {
             if (std.mem.find(u8, program, text) == null) return error.MissingCode;
         }
         var symbols: Symbols = try .init(program);
@@ -77,6 +77,8 @@ const Symbols = struct {
 /// Whether a part of the name, such as `heap` in `heap.FixedBufferAllocator.alloc`,
 /// belongs to an allocator or to a call that gets memory.
 fn isAllocator(name: []const u8) bool {
+    // Only the one of C. A Zig function with this name need not free memory.
+    if (std.mem.eql(u8, std.mem.trimStart(u8, name, "_"), "free")) return true;
     var start: usize = 0;
     for (name, 0..) |byte, i| {
         if (std.ascii.isAlphanumeric(byte) or byte == '_') continue;
@@ -89,17 +91,17 @@ fn isAllocator(name: []const u8) bool {
 fn isAllocatorPart(part: []const u8) bool {
     const word = std.mem.trimStart(u8, part, "_");
     for ([_][]const u8{
-        "heap", "Allocator", "malloc", "calloc",      "realloc",        "free",          "mmap",   "mmap64",
+        "heap", "Allocator", "malloc", "calloc",      "realloc",        "mmap",          "mmap64",
         "brk",  "sbrk",      "mremap", "libc_malloc", "posix_memalign", "aligned_alloc", "munmap",
     }) |other| if (std.mem.eql(u8, word, other)) return true;
     return false;
 }
 
 test "symbols: knows the names of allocators" {
-    for ([_][]const u8{ "malloc", "__libc_malloc", "mmap", "os.linux.mmap", "brk", "heap.FixedBufferAllocator.alloc", "mem.Allocator.dupe__anon_12", "x.f(heap.Page)" }) |name| {
+    for ([_][]const u8{ "malloc", "free", "heap.FixedBufferAllocator.free", "__libc_malloc", "mmap", "os.linux.mmap", "brk", "heap.FixedBufferAllocator.alloc", "mem.Allocator.dupe__anon_12", "x.f(heap.Page)" }) |name| {
         try std.testing.expect(isAllocator(name));
     }
-    for ([_][]const u8{ "", "_start", "projection.write", "cheap.sort", "memcpy", "mem.eql", "heapsort", "breaks" }) |name| {
+    for ([_][]const u8{ "", "_start", "storage.Storage.free", "projection.write", "cheap.sort", "memcpy", "mem.eql", "heapsort", "breaks" }) |name| {
         try std.testing.expect(!isAllocator(name));
     }
 }

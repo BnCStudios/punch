@@ -18,8 +18,8 @@
 //!   `<name>`, `[options]`, `...`, or `*` any command below the ones named so far
 //!   is meant. `--` ends the flags.
 //! - Code that starts with `demo.` and has only letters, digits, `.`, `_`, and
-//!   `-` is the dotted name of a command, as in `demo.remote.add`. Write a file
-//!   name like that as `./demo.toml`.
+//!   `-` is the dotted name of a command, as in `demo.remote.add`, or of a tool.
+//!   Write a file name like that as `./demo.toml`.
 //! - A `--flag` in the text, or at the start of code, is a flag of any command.
 //!   `--server.*` stands for every flag that starts so. Write `\--flag` in the
 //!   text for a flag of another program, or for a word after a dash.
@@ -34,6 +34,7 @@
 
 const std = @import("std");
 const cli = @import("cli.zig");
+const manifest = @import("manifest.zig");
 const registries = @import("registry.zig");
 const Registry = registries.Registry;
 const Writer = std.Io.Writer;
@@ -826,6 +827,10 @@ const Shell = struct {
                 return null;
             }
             if (isDotted(registry.name, word)) {
+                if (isTool(registry, word)) {
+                    shell.state = .other;
+                    return null;
+                }
                 shell.state = .command;
                 shell.path = dottedPath(registry, word) orelse
                     return .{ .kind = .unknown_command, .start = start, .end = start + word.len };
@@ -834,8 +839,8 @@ const Shell = struct {
             shell.state = if (is_flag) .lone_flags else .other;
         }
         if (shell.state == .other) return null;
-        if (shell.manifest) |manifest| {
-            return .{ .kind = .flag_of_another_command, .start = manifest, .end = manifest + "--".len + MANIFEST_FLAG.len };
+        if (shell.manifest) |flag| {
+            return .{ .kind = .flag_of_another_command, .start = flag, .end = flag + manifest.FLAG.len };
         }
 
         if (std.mem.eql(u8, word, "--")) {
@@ -945,6 +950,11 @@ fn isDotted(program: []const u8, word: []const u8) bool {
     return isWord(rest[1..]) and rest[rest.len - 1] != '.';
 }
 
+fn isTool(registry: Registry, name: []const u8) bool {
+    for (registry.tools) |tool| if (std.mem.eql(u8, tool.name, name)) return true;
+    return false;
+}
+
 /// The path of a dotted name, which may stop before the end of a command.
 fn dottedPath(registry: Registry, word: []const u8) ?[]const u8 {
     for (registry.commands) |command| {
@@ -987,7 +997,7 @@ fn canPrecedeFlag(byte: u8) bool {
 }
 
 const HELP_FLAG = "help";
-const MANIFEST_FLAG = "agent-manifest";
+const MANIFEST_FLAG = manifest.FLAG["--".len..];
 
 fn hasFlag(registry: Registry, name: FlagName) bool {
     if (name.matches(HELP_FLAG) or name.matches(MANIFEST_FLAG)) return true;
@@ -1510,6 +1520,38 @@ test "projection: reads a program without subcommands" {
     try testing.expectEqual(null, checkReferences(single, "`demo` `demo --url a` `demo [options]`"));
     try testing.expectEqual(.unknown_command, checkReferences(single, "`demo serve`").?.kind);
     try testing.expectEqual(.unknown_flag, checkReferences(single, "`demo --root`").?.kind);
+}
+
+test "projection: a dotted name may be a tool" {
+    var registry = demo;
+    var tool = demo.tools[0];
+    tool.name = "demo.files";
+    registry.tools = &.{tool};
+    try testing.expectEqual(null, checkReferences(registry, "`demo.files`"));
+    try testing.expectEqual(.unknown_command, checkReferences(registry, "`demo.file`").?.kind);
+    try testing.expectEqual(.unknown_command, checkReferences(demo, "`demo.files`").?.kind);
+}
+
+test "projection: reads the registry of a type" {
+    const Command = union(enum) {
+        remote: union(enum) {
+            add: struct { url: []const u8, dry_run: bool },
+
+            pub const descriptions = .{ .add = "Undo with `demo remote rm --url a`" };
+            pub const capabilities = .{ .add = .{ .network, .mutating } };
+        },
+        list,
+    };
+    const registry = comptime registries.of(.{ .name = "demo", .Command = Command });
+    var current: [DEFAULT_MAX_BYTES]u8 = undefined;
+    var out: [DEFAULT_MAX_BYTES]u8 = undefined;
+    const text = try write(registry, .{}, &current);
+    try testing.expect(std.mem.find(u8, text, "| `demo list` | not declared |  |\n| `demo remote add` | mutating, network | ") != null);
+    try testing.expect(std.mem.find(u8, text, "| `--dry-run` | bool | no |  |\n| `--url` | string | yes |  |\n") != null);
+    try testing.expectEqualStrings(
+        "AGENTS.md: description of demo remote add: unknown command: demo remote rm\n",
+        gate(registry, .{}, "AGENTS.md", text, &out).text,
+    );
 }
 
 test "projection: reads its own text, and finds what a change broke" {

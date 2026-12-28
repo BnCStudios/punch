@@ -9,6 +9,14 @@ const projection = punch.projection;
 
 pub const panic = std.debug.FullPanic(stop);
 
+const Command = union(enum) {
+    add: struct { url: []const u8, tag: []const []const u8 = &.{}, count: u16 = 1 },
+    list,
+
+    pub const capabilities = .{ .add = .{ .mutating, .network } };
+};
+const program: punch.registry.Program = .{ .name = "demo", .description = "Demo", .Command = Command };
+
 var input: [4096]u8 = @splat(0);
 var input_len: usize = 0;
 var output: [16 * 1024]u8 = undefined;
@@ -17,9 +25,11 @@ var result: usize = 0;
 
 export fn _start() noreturn {
     const len = @min(@as(*volatile usize, &input_len).*, input.len / 2);
-    var copy: [input.len]u8 = undefined;
-    for (&copy, 0..) |*byte, i| byte.* = @as(*volatile u8, &input[i]).*;
+    var copy: [input.len:0]u8 = undefined;
+    copy[copy.len] = 0;
+    for (copy[0..], 0..) |*byte, i| byte.* = @as(*volatile u8, &input[i]).*;
     keep(run(copy[0..len], copy[copy.len / 2 ..][0..len]));
+    keep(derived(copy[len..copy.len :0], copy[0..len]));
     stop("", null);
 }
 
@@ -29,6 +39,24 @@ fn stop(_: []const u8, _: ?usize) noreturn {
 
 fn keep(value: usize) void {
     @as(*volatile usize, &result).* = value;
+}
+
+/// The registry and the manifest of a type. An empty `arg` asks for the latter.
+fn derived(arg: [:0]const u8, text: []const u8) usize {
+    const registry = comptime punch.registry.of(program);
+    var sum = projection.gate(registry, .{}, "AGENTS.md", text, &output).text.len;
+    sum += projection.gateReferences(registry, "README.md", text, &output).text.len;
+    const args = [_][:0]const u8{ if (arg[0] == 0) punch.manifest.FLAG else "add", arg };
+    switch (punch.manifest.start(program, args[0 .. 1 + @as(usize, @intFromBool(arg[0] != 0))], &output)) {
+        .run => |command| sum += switch (command) {
+            .add => |add| add.url.len + add.tag.len + add.count,
+            .list => 1,
+        },
+        .exit => |exit| for (exit.text) |byte| {
+            sum += byte;
+        },
+    }
+    return sum;
 }
 
 fn run(name: []const u8, text: []const u8) usize {
