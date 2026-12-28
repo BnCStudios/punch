@@ -16,6 +16,7 @@ test "every public declaration compiles without an operating system" {
     std.testing.refAllDecls(punch.json);
     std.testing.refAllDecls(punch.manifest);
     std.testing.refAllDecls(punch.mcp);
+    std.testing.refAllDecls(punch.projection);
     std.testing.refAllDecls(punch.registry);
 }
 

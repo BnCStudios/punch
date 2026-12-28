@@ -1,8 +1,8 @@
 # punch
 
-Command line flags, JSON, HTTP routes, MCP tool schemas, and a manifest for
-agents, derived at compile time from plain Zig types. One type is the parser, the
-encoder, the usage text, and the schema.
+Command line flags, JSON, HTTP routes, MCP tool schemas, and a manifest and docs
+for agents, derived at compile time from plain Zig types. One type is the parser,
+the encoder, the usage text, and the schema.
 
 - No allocation and no I/O: results go into buffers that you pass in.
 - No dependencies and no operating system: all of it compiles for
@@ -251,13 +251,55 @@ missing is `null`, not left out:
 - `comptime { punch.manifest.assertDocumented(program); }` turns missing
   descriptions and capabilities into one compile error that lists all of them.
 
+## Docs for agents
+
+`punch.projection` writes an `AGENTS.md` or `llms.txt` from the same program, and
+checks that it, and the texts you write by hand, stay true.
+
+```zig
+test "projection" {
+    const projection = punch.projection;
+    const registry = comptime punch.registry.of(program);
+    var buffer: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    var out: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    const text = try projection.write(registry, .{ .format = .agents_md }, &buffer);
+    try testing.expect(std.mem.find(u8, text, "| `demo serve` | network, read_only | Serve a directory |") != null);
+
+    // For a `--check` flag: the code is 0 while the file is what `write` gives.
+    try testing.expectEqual(0, projection.gate(registry, .{ .format = .agents_md }, "AGENTS.md", text, &out).code);
+    // In a text written by hand, the commands and flags must exist.
+    const exit = projection.gateReferences(registry, "README.md", "Run `demo serve --prot 80`", &out);
+    try testing.expectEqual(1, exit.code);
+    try testing.expectEqualStrings("README.md:1:17: unknown flag: --prot\n", exit.text);
+}
+```
+
+- `write` gives the whole text or an error, never a part. More than `max_bytes`,
+  by default 6 KiB, is `error.OverBudget`, and `size` tells how much is needed.
+  Descriptions are escaped, so they cannot break the tables.
+- `gate` fails with one line, such as `AGENTS.md:12:3: differs from the program`,
+  when any byte differs, or when a doc comment cites a command or flag that does
+  not exist. `gateReferences` checks only what a text cites. `check`,
+  `checkDescriptions`, and `checkReferences` give the same as data.
+- Checked are code that starts with the program, as in `demo serve --root a` or
+  `demo.serve`, with the flags of that command, and a `--flag` in plain text or
+  alone in code, which any command may have. Fenced blocks count when they are
+  shell or have no language. Code of other programs, such as `git push --force`,
+  is skipped. Write `\--flag` for any other flag, and `./demo.toml` for a file.
+- [`examples/agent_docs`](examples/agent_docs/main.zig) is a whole program with
+  `docs` and `docs --check` commands.
+
 ## Development
 
 - `zig build test` - all tests, the quickstart, and the check below
 - `zig build check-wasm` - compile every module for `wasm32-freestanding`
 - `zig build audit` - the tests in Debug and ReleaseSafe, the freestanding checks,
-  [a program that must not compile](examples/undocumented.zig), and
-  [a package that depends on punch](examples/consumer_smoke/src/main.zig)
+  [a program that must not compile](examples/undocumented.zig), and the steps below
+- `zig build consumer-smoke` - [a package that depends on punch](examples/consumer_smoke/src/main.zig)
+- `zig build hostile-consumer` - [one that treats it badly](examples/hostile_consumer/src/main.zig),
+  and a search for allocators in a linked freestanding program
+- `zig build check-docs` - the texts of `examples/agent_docs` are up to date. After
+  a change, run `zig build docs` to write them again
 - `git config core.hooksPath .githooks` - check commits, and run the audit
   before a push
 

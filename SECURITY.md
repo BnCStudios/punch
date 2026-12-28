@@ -41,6 +41,9 @@ memory errors, panics, and wrong results on untrusted input in:
 - Manifests that leave out a command, flag, tool, or operation, or that show
   other capabilities than the program declares (`src/registry.zig`,
   `src/manifest.zig`).
+- Texts for agents whose structure a description can break, and checks of any
+  text that panic, take more than linear time, or miss a difference
+  (`src/projection.zig`).
 
 Capabilities are what a program says about itself. Punch does not check or enforce
 them, so do not rely on the manifest of a program that you do not trust.

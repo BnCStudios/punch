@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     b.step("check-wasm", "Compile every module for wasm32-freestanding").dependOn(&wasm.step);
     test_step.dependOn(&wasm.step);
 
-    const audit_step = b.step("audit", "Run the tests in Debug and ReleaseSafe, the freestanding and compile error checks, and the consumer smoke test");
+    const audit_step = b.step("audit", "Run the tests in Debug and ReleaseSafe, the freestanding and compile error checks, the texts for agents, and the packages that depend on punch");
     for ([_]std.builtin.Optimize{ .debug, .safe }) |mode| {
         // The module of the chosen mode is shared with the `test` step.
         const module = if (mode == optimize) punch else punchModule(b, target, mode);
@@ -72,13 +72,42 @@ pub fn build(b: *std.Build) void {
     b.step("check-purity", "Compile every public declaration for x86_64-freestanding-none").dependOn(&purity.step);
     audit_step.dependOn(&purity.step);
 
-    // A separate build, so that punch is resolved as a dependency.
-    const consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run", "-j1", "--summary", "all" });
-    consumer.setName("consumer smoke");
-    consumer.setCwd(b.path("examples/consumer_smoke"));
-    consumer.has_side_effects = true;
-    b.step("consumer-smoke", "Build and run a package that depends on punch").dependOn(&consumer.step);
-    audit_step.dependOn(&consumer.step);
+    const notes = b.addExecutable(.{ .name = "notes", .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/agent_docs/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "punch", .module = punch }},
+    }) });
+    const check_docs = b.addRunArtifact(notes);
+    check_docs.addArgs(&.{ "docs", "--check", "--dir" });
+    check_docs.addDirectoryArg(b.path("examples/agent_docs"));
+    // The build does not know which files it reads, so it always runs.
+    check_docs.has_side_effects = true;
+    b.step("check-docs", "Check that the texts for agents of an example are up to date").dependOn(&check_docs.step);
+    audit_step.dependOn(&check_docs.step);
+
+    const write_docs = b.addRunArtifact(notes);
+    write_docs.addArgs(&.{ "docs", "--dir" });
+    write_docs.addDirectoryArg(b.path("examples/agent_docs"));
+    write_docs.has_side_effects = true;
+    b.step("docs", "Write the texts for agents of the example").dependOn(&write_docs.step);
+
+    const consumer = consumerBuild(b, "examples/consumer_smoke");
+    b.step("consumer-smoke", "Build and run a package that depends on punch").dependOn(consumer);
+    audit_step.dependOn(consumer);
+
+    const hostile = consumerBuild(b, "examples/hostile_consumer");
+    b.step("hostile-consumer", "Build and run a package that treats punch badly, and look for allocators").dependOn(hostile);
+    audit_step.dependOn(hostile);
+}
+
+/// A separate build, so that punch is resolved as a dependency.
+fn consumerBuild(b: *std.Build, path: []const u8) *std.Build.Step {
+    const run = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "run", "-j1", "--summary", "all" });
+    run.setName(path);
+    run.setCwd(b.path(path));
+    run.has_side_effects = true;
+    return &run.step;
 }
 
 fn punchModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) *std.Build.Module {

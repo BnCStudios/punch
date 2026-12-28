@@ -104,6 +104,15 @@ export fn command(len: usize) usize {
     };
 }
 
+/// Compares a file with the text for agents, and checks what the file cites.
+/// Returns the size of the reason, or 0 when all is right.
+export fn check(len: usize) usize {
+    if (len > input.len) return 0;
+    const registry = comptime punch.registry.of(program);
+    const file = punch.projection.gate(registry, .{}, "AGENTS.md", input[0..len], &output);
+    return file.text.len + punch.projection.gateReferences(registry, "README.md", input[0..len], &output).text.len;
+}
+
 /// Decodes a tool call. Returns the number of operations, or the size of the
 /// schemas when it is not valid.
 export fn call(len: usize) usize {

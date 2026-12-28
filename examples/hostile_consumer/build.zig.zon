@@ -1,0 +1,14 @@
+.{
+    .name = .punch_hostile_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0xb406562b6b0c7eb7,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .punch = .{ .path = "../.." },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
