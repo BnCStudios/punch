@@ -244,8 +244,10 @@ missing is `null`, not left out:
   the program does not declare them. Treat that as not safe. They are what the
   program says about itself, and punch does not enforce them.
 - A tool without its own `pub const capabilities = .{.read_only};` in its input
-  gets the ones that cover its operations. Declaring less than that, or a wrong
-  name or tag, is a compile error.
+  gets the ones that cover its operations, or `null` when one of them, or a union
+  further inside of the input, does not declare any. Declaring less than the
+  operations do, or a wrong name or tag, is a compile error. So is anything but
+  `.{ .mutating, .network }` for a tool with an undeclared operation.
 - Names have only ASCII letters, digits, `_`, and `-` between single dots, so a
   policy can match `demo.serve` or `demo.remote.*`.
 - `comptime { punch.manifest.assertDocumented(program); }` turns missing

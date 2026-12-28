@@ -83,8 +83,12 @@ pub fn build(b: *std.Build) void {
     check_docs.addDirectoryArg(b.path("examples/agent_docs"));
     // The build does not know which files it reads, so it always runs.
     check_docs.has_side_effects = true;
-    b.step("check-docs", "Check that the texts for agents of an example are up to date").dependOn(&check_docs.step);
-    audit_step.dependOn(&check_docs.step);
+    const check_docs_step = b.step("check-docs", "Check that the texts for agents of an example are up to date");
+    check_docs_step.dependOn(&check_docs.step);
+    // The last README that fits, and one whose end would not be read.
+    check_docs_step.dependOn(checkReadme(b, notes, 6 * 1024, "README.md:1:6139: unknown flag: --nope\n"));
+    check_docs_step.dependOn(checkReadme(b, notes, 6 * 1024 + 1, "README.md: more than 6144 bytes\n"));
+    audit_step.dependOn(check_docs_step);
 
     const write_docs = b.addRunArtifact(notes);
     write_docs.addArgs(&.{ "docs", "--dir" });
@@ -99,6 +103,27 @@ pub fn build(b: *std.Build) void {
     const hostile = consumerBuild(b, "examples/hostile_consumer");
     b.step("hostile-consumer", "Build and run a package that treats punch badly, and look for allocators").dependOn(hostile);
     audit_step.dependOn(hostile);
+}
+
+/// Checks a README of `len` bytes that cites a missing flag at its end, beside
+/// texts that are up to date.
+fn checkReadme(b: *std.Build, notes: *std.Build.Step.Compile, len: usize, expected: []const u8) *std.Build.Step {
+    const readme = b.allocator.alloc(u8, len) catch @panic("OOM");
+    @memset(readme, ' ');
+    readme[0] = 'a';
+    @memcpy(readme[len - "--nope".len ..], "--nope");
+    const files = b.addWriteFiles();
+    _ = files.add("README.md", readme);
+    for ([_][]const u8{ "AGENTS.md", "llms.txt" }) |name| {
+        _ = files.addCopyFile(b.path(b.fmt("examples/agent_docs/{s}", .{name})), name);
+    }
+    const run = b.addRunArtifact(notes);
+    run.setName(b.fmt("notes docs --check with a README of {d} bytes", .{len}));
+    run.addArgs(&.{ "docs", "--check", "--dir" });
+    run.addDirectoryArg(files.getDirectory());
+    run.expectStdErrEqual(expected);
+    run.expectExitCode(1);
+    return &run.step;
 }
 
 /// A separate build, so that punch is resolved as a dependency.
