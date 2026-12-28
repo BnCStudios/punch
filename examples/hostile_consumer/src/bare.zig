@@ -45,6 +45,7 @@ fn run(name: []const u8, text: []const u8) usize {
         .error_codes = &.{},
     };
     var sum: usize = 0;
+    if (projection.checkDescriptions(registry)) |broken| sum += broken.reference.offset;
     for ([_]projection.Format{ .agents_md, .llms_txt }) |format| {
         const settings: projection.Options = .{ .format = format, .max_bytes = text.len * 8 };
         sum += projection.size(registry, format);

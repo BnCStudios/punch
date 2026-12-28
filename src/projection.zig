@@ -3,8 +3,9 @@
 //!
 //! `write` gives an `AGENTS.md` or an `llms.txt`. `check` compares one with the
 //! file in the repository, and `checkReferences` finds commands and flags in any
-//! Markdown that the program does not have. `gate` and `gateReferences` turn
-//! these into the result of a `--check` flag. The caller reads and writes files.
+//! Markdown that the program does not have. `checkDescriptions` does the same in
+//! the descriptions of the program itself. `gate` and `gateReferences` turn these
+//! into the result of a `--check` flag. The caller reads and writes files.
 //!
 //! What counts as a reference, for a program `demo`:
 //!
@@ -22,10 +23,14 @@
 //! - A `--flag` in the text, or at the start of code, is a flag of any command.
 //!   `--server.*` stands for every flag that starts so. Write `\--flag` in the
 //!   text for a flag of another program, or for a word after a dash.
-//! - `--help`, `-h`, and `--agent-manifest` always exist.
+//! - `--help` and `-h` belong to every command. `--agent-manifest` is only for
+//!   the program, as its single argument: `demo --agent-manifest`.
 //!
 //! All other code, such as `zig build --summary all`, and HTML comments are
 //! skipped. Links and other HTML are read as text.
+//!
+//! A doc comment follows the same rules. To cite a flag of another program there,
+//! write its command line as a code span, such as `git push --force`.
 
 const std = @import("std");
 const cli = @import("cli.zig");
@@ -35,7 +40,7 @@ const Writer = std.Io.Writer;
 
 /// Small enough to be in every prompt.
 pub const DEFAULT_MAX_BYTES = 6 * 1024;
-/// Bytes of a cited command or flag in the text of `gate`.
+/// Bytes of a name, or of a cited command or flag, in the text of `gate`.
 pub const MAX_SHOWN_BYTES = 80;
 /// Backticks around a code span. A longer run is read as text.
 pub const MAX_BACKTICKS = 32;
@@ -67,7 +72,7 @@ pub const WriteError = error{
 /// and tabs become a space, and control characters, invalid UTF-8, and characters
 /// that change the direction of the text become U+FFFD. A backslash is put before
 /// backslashes, backticks, `|`, the start of a tag or link, the start of a block,
-/// and a `--flag` that no command has.
+/// and a `--flag` that no command has. `checkDescriptions` reports such a flag.
 pub fn write(registry: Registry, options: Options, out: []u8) WriteError![]const u8 {
     var text: Text = .{ .out = out };
     writeAll(registry, options.format, &text);
@@ -448,6 +453,56 @@ pub fn checkReferences(registry: Registry, text: []const u8) ?BrokenReference {
     };
 }
 
+/// A description in the registry that cites what the program does not have.
+pub const BrokenDescription = struct {
+    owner: Owner,
+    /// The location is the one in the description.
+    reference: BrokenReference,
+
+    /// What is described, by its names in the registry.
+    pub const Owner = union(enum) {
+        program: []const u8,
+        /// The program and the path of the command.
+        command: [2][]const u8,
+        /// The same, and the flag.
+        flag: [3][]const u8,
+        tool: []const u8,
+        /// The tool and the operation.
+        operation: [2][]const u8,
+        exit_code: u8,
+    };
+};
+
+/// Finds the first description whose references do not exist. `write` escapes
+/// them, so its text does not show them to `checkReferences`.
+pub fn checkDescriptions(registry: Registry) ?BrokenDescription {
+    const program = registry.name;
+    if (checkDescription(registry, registry.description, .{ .program = program })) |broken| return broken;
+    for (registry.commands) |command| {
+        if (checkDescription(registry, command.description, .{ .command = .{ program, command.path } })) |broken| return broken;
+        for (command.flags) |flag| {
+            const owner: BrokenDescription.Owner = .{ .flag = .{ program, command.path, flag.name } };
+            if (checkDescription(registry, flag.description, owner)) |broken| return broken;
+        }
+    }
+    for (registry.tools) |tool| {
+        if (checkDescription(registry, tool.description, .{ .tool = tool.name })) |broken| return broken;
+        for (tool.operations) |operation| {
+            const owner: BrokenDescription.Owner = .{ .operation = .{ tool.name, operation.name } };
+            if (checkDescription(registry, operation.description, owner)) |broken| return broken;
+        }
+    }
+    for (registry.exit_codes) |exit| {
+        if (checkDescription(registry, exit.description, .{ .exit_code = exit.code })) |broken| return broken;
+    }
+    return null;
+}
+
+fn checkDescription(registry: Registry, description: ?[]const u8, owner: BrokenDescription.Owner) ?BrokenDescription {
+    const reference = checkReferences(registry, description orelse return null) orelse return null;
+    return .{ .owner = owner, .reference = reference };
+}
+
 const Broken = struct {
     kind: @FieldType(BrokenReference, "kind"),
     start: usize,
@@ -712,6 +767,8 @@ const Shell = struct {
     is_open: bool = false,
     /// The next word is a value.
     is_value: bool = false,
+    /// Where an `--agent-manifest` is, which must be the only argument.
+    manifest: ?usize = null,
 
     fn read(shell: *Shell, registry: Registry, text: []const u8, start: usize, end: usize) ?Broken {
         var at = start;
@@ -777,6 +834,9 @@ const Shell = struct {
             shell.state = if (is_flag) .lone_flags else .other;
         }
         if (shell.state == .other) return null;
+        if (shell.manifest) |manifest| {
+            return .{ .kind = .flag_of_another_command, .start = manifest, .end = manifest + "--".len + MANIFEST_FLAG.len };
+        }
 
         if (std.mem.eql(u8, word, "--")) {
             shell.state = .other;
@@ -802,11 +862,18 @@ const Shell = struct {
 
     fn readFlag(shell: *Shell, registry: Registry, text: []const u8, start: usize, end: usize) ?Broken {
         const is_lone = shell.state == .lone_flags;
+        const is_first = shell.state == .command and shell.path.len == 0 and !shell.is_open;
         if (!is_lone) shell.state = .flags;
         const name = flagName(text[start + 2 .. end]) orelse return null;
         const name_end = start + 2 + name.text.len;
-        if (isBuiltIn(name)) return null;
-        var kind: @FieldType(Broken, "kind") = .unknown_flag;
+        if (name.matches(HELP_FLAG)) return null;
+        const is_manifest = name.matches(MANIFEST_FLAG);
+        if (is_manifest and is_lone) return null;
+        if (is_manifest and is_first and name_end == end) {
+            shell.manifest = start;
+            return null;
+        }
+        var kind: @FieldType(Broken, "kind") = if (is_manifest) .flag_of_another_command else .unknown_flag;
         for (registry.commands) |command| {
             const flag = findFlag(command, name) orelse continue;
             const is_meant = is_lone or if (shell.is_open)
@@ -919,12 +986,11 @@ fn canPrecedeFlag(byte: u8) bool {
     return !std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "-\\/.!<#=?&%", byte) == null;
 }
 
-fn isBuiltIn(name: FlagName) bool {
-    return name.matches("help") or name.matches("agent-manifest");
-}
+const HELP_FLAG = "help";
+const MANIFEST_FLAG = "agent-manifest";
 
 fn hasFlag(registry: Registry, name: FlagName) bool {
-    if (isBuiltIn(name)) return true;
+    if (name.matches(HELP_FLAG) or name.matches(MANIFEST_FLAG)) return true;
     for (registry.commands) |command| if (findFlag(command, name) != null) return true;
     return false;
 }
@@ -953,9 +1019,12 @@ fn isPath(path: []const u8) bool {
 /// The result of a `--check` flag for a file that `write` made. `current` is the
 /// contents of the file `name`, and `out` must have room for the text and must
 /// not overlap `current`. The code is 0 without a text when they are equal and
-/// every reference exists. Otherwise it is 1 with one line that tells where and
-/// why, such as `AGENTS.md:12:3: ...`, cut if `out` is too small for it.
+/// every reference exists, also in the descriptions of the registry. Otherwise it
+/// is 1 with one line that tells where and why, such as `AGENTS.md:12:3: ...` or
+/// `AGENTS.md: description of demo add --url: ...`, cut if `out` is too small.
 pub fn gate(registry: Registry, options: Options, name: []const u8, current: []const u8, out: []u8) cli.Exit {
+    // The source comes first, as a new file would not help.
+    if (checkDescriptions(registry)) |broken| return failDescription(name, broken, out);
     const expected = write(registry, options, out) catch |err| {
         const needed = size(registry, options.format);
         return switch (err) {
@@ -975,22 +1044,47 @@ pub fn gate(registry: Registry, options: Options, name: []const u8, current: []c
 /// checks only the references.
 pub fn gateReferences(registry: Registry, name: []const u8, text: []const u8, out: []u8) cli.Exit {
     const broken = checkReferences(registry, text) orelse return .{ .code = 0, .text = "" };
-    var shown: [MAX_SHOWN_BYTES]u8 = undefined;
-    const count = @min(shown.len, broken.text.len);
-    for (broken.text[0..count], shown[0..count]) |byte, *copy| {
-        copy.* = if (std.ascii.isControl(byte)) ' ' else byte;
-    }
-    return fail(out, "{s}:{d}:{d}: {s}: {s}\n", .{ name, broken.line, broken.column, switch (broken.kind) {
+    return fail(out, "{s}:{d}:{d}: {s}: {s}\n", .{ name, broken.line, broken.column, reason(broken), shown(broken.text) });
+}
+
+fn failDescription(name: []const u8, broken: BrokenDescription, out: []u8) cli.Exit {
+    const why = reason(broken.reference);
+    const text = shown(broken.reference.text);
+    return switch (broken.owner) {
+        .program => |program| fail(out, "{s}: description of {s}: {s}: {s}\n", .{ name, shown(program), why, text }),
+        .command => |names| fail(out, "{s}: description of {s}{s}{s}: {s}: {s}\n", .{
+            name, shown(names[0]), if (names[1].len > 0) " " else "", shown(names[1]), why, text,
+        }),
+        .flag => |names| fail(out, "{s}: description of {s}{s}{s} --{s}: {s}: {s}\n", .{
+            name, shown(names[0]), if (names[1].len > 0) " " else "", shown(names[1]), shown(names[2]), why, text,
+        }),
+        .tool => |tool| fail(out, "{s}: description of tool {s}: {s}: {s}\n", .{ name, shown(tool), why, text }),
+        .operation => |names| fail(out, "{s}: description of tool {s} {s}: {s}: {s}\n", .{ name, shown(names[0]), shown(names[1]), why, text }),
+        .exit_code => |code| fail(out, "{s}: description of exit code {d}: {s}: {s}\n", .{ name, code, why, text }),
+    };
+}
+
+fn reason(broken: BrokenReference) []const u8 {
+    return switch (broken.kind) {
         .unknown_command => "unknown command",
         .unknown_flag => "unknown flag",
         .flag_of_another_command => "flag of another command",
-    }, shown[0..count] });
+    };
 }
 
+fn shown(text: []const u8) []const u8 {
+    return text[0..@min(text.len, MAX_SHOWN_BYTES)];
+}
+
+/// `format` ends with a line end, and the texts in it cannot add another one.
 fn fail(out: []u8, comptime format: []const u8, args: anytype) cli.Exit {
     var writer: Writer = .fixed(out);
     writer.print(format, args) catch {};
-    return .{ .code = 1, .text = writer.buffered() };
+    const text = writer.buffered();
+    for (text, 0..) |*byte, i| {
+        if (std.ascii.isControl(byte.*) and !(byte.* == '\n' and i == text.len - 1)) byte.* = ' ';
+    }
+    return .{ .code = 1, .text = text };
 }
 
 const testing = std.testing;
@@ -1292,7 +1386,9 @@ test "projection: accepts references that exist" {
         "`demo serve --root nope --root=--nope --level debug`",
         "`demo serve --root 'a; demo nope' --listen.port 80`",
         "`demo serve --listen.port -1 --root -x`",
-        "`demo --help` `demo -h` `demo remote --help` `demo serve -h` `demo --agent-manifest`",
+        "`demo --help` `demo -h` `demo remote --help` `demo serve -h` `demo serve --root a --help`",
+        "`demo --agent-manifest` `$ demo --agent-manifest > demo.json` `demo [--agent-manifest]` `--agent-manifest` --agent-manifest",
+        "`demo --agent-manifest | jq .name` `demo --agent-manifest # all`",
         "`demo.remote.add` `demo.remote` `demo.serve --root a`",
         "`demo.run()` `./demo.toml` `demo.` `demos nope` `demo-x nope` `demo: unknown command: nope`",
         "`demo <command> --root` `demo [options]` `demo ... --url` `demo remote * --url` `demo serve [--root <dir>]`",
@@ -1388,6 +1484,14 @@ test "projection: finds references that do not exist" {
         .{ .flag_of_another_command, "`demo remote <name> --root a`", "--root", 1, 21 },
         .{ .flag_of_another_command, "`demo.remote.list --force`", "--force", 1, 19 },
         .{ .flag_of_another_command, "`demo --force`", "--force", 1, 7 },
+        .{ .flag_of_another_command, "`demo serve --agent-manifest`", "--agent-manifest", 1, 13 },
+        .{ .flag_of_another_command, "`demo remote --agent-manifest`", "--agent-manifest", 1, 14 },
+        .{ .flag_of_another_command, "`demo.serve --agent-manifest`", "--agent-manifest", 1, 13 },
+        .{ .flag_of_another_command, "`demo <command> --agent-manifest`", "--agent-manifest", 1, 17 },
+        .{ .flag_of_another_command, "`demo --help --agent-manifest`", "--agent-manifest", 1, 14 },
+        .{ .flag_of_another_command, "`demo --agent-manifest --help`", "--agent-manifest", 1, 7 },
+        .{ .flag_of_another_command, "`demo --agent-manifest serve`", "--agent-manifest", 1, 7 },
+        .{ .flag_of_another_command, "`demo --agent-manifest=a`", "--agent-manifest", 1, 7 },
     }) |case| {
         const kind, const text, const expected, const line, const column = case;
         errdefer std.debug.print("in: {s}\n", .{text});
@@ -1489,6 +1593,120 @@ test "projection: gate tells what is wrong in one line" {
         const exit = gate(demo, case.options, "AGENTS.md", case.current, out[0..case.room]);
         try testing.expectEqual(1, exit.code);
         try testing.expectEqualStrings(case.expected, exit.text);
+    }
+}
+
+const Described = enum { program, command, flag, tool, operation, exit_code };
+
+/// `demo` with another description in one place.
+const Redescribed = struct {
+    flags: [2]registries.Flag,
+    commands: [3]registries.Command,
+    operations: [2]registries.Operation,
+    tools: [1]registries.Tool,
+    exit_codes: [2]registries.ExitCode,
+
+    fn init(all: *Redescribed, place: Described, text: []const u8) Registry {
+        all.flags = demo.commands[0].flags[0..2].*;
+        all.commands = demo.commands[0..3].*;
+        all.commands[0].flags = &all.flags;
+        all.operations = demo.tools[0].operations[0..2].*;
+        all.tools = demo.tools[0..1].*;
+        all.tools[0].operations = &all.operations;
+        all.exit_codes = demo.exit_codes[0..2].*;
+        var registry = demo;
+        registry.commands = &all.commands;
+        registry.tools = &all.tools;
+        registry.exit_codes = &all.exit_codes;
+        switch (place) {
+            .program => registry.description = text,
+            .command => all.commands[1].description = text,
+            .flag => all.flags[1].description = text,
+            .tool => all.tools[0].description = text,
+            .operation => all.operations[1].description = text,
+            .exit_code => all.exit_codes[1].description = text,
+        }
+        return registry;
+    }
+};
+
+test "projection: gate finds a stale description in an equal file" {
+    const Case = struct { Described, []const u8 };
+    for ([_]Case{
+        .{ .program, "demo" },
+        .{ .command, "demo remote list" },
+        .{ .flag, "demo remote add --url" },
+        .{ .tool, "tool files" },
+        .{ .operation, "tool files stat" },
+        .{ .exit_code, "exit code 2" },
+    }) |case| {
+        const place, const owner = case;
+        const Stale = struct { []const u8, []const u8 };
+        for ([_]Stale{
+            .{ "Same as --limt", "unknown flag: --limt" },
+            .{ "Same as `demo lst --limt`", "unknown command: demo lst" },
+            .{ "Same as `demo serve\n --limt`.", "unknown flag: --limt" },
+            .{ "Same as `demo serve --url a`", "flag of another command: --url" },
+            .{ "See `demo.lst`", "unknown command: demo.lst" },
+        }) |stale| {
+            const description, const why = stale;
+            var all: Redescribed = undefined;
+            const registry = all.init(place, description);
+            var current: [DEFAULT_MAX_BYTES]u8 = undefined;
+            var out: [DEFAULT_MAX_BYTES]u8 = undefined;
+            for ([_]Format{ .agents_md, .llms_txt }) |format| {
+                const options: Options = .{ .format = format };
+                const text = try write(registry, options, &current);
+                // Neither the file nor its own references show it.
+                try testing.expectEqual(null, check(try write(registry, options, &out), text));
+                try testing.expectEqual(null, checkReferences(registry, text));
+
+                var line: [256]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&line, "AGENTS.md: description of {s}: {s}\n", .{ owner, why });
+                const exit = gate(registry, options, "AGENTS.md", text, &out);
+                try testing.expectEqual(1, exit.code);
+                try testing.expectEqualStrings(expected, exit.text);
+            }
+        }
+    }
+}
+
+test "projection: checkDescriptions tells whose description it is" {
+    var all: Redescribed = undefined;
+    try testing.expectEqual(null, checkDescriptions(demo));
+    const broken = checkDescriptions(all.init(.flag, "One\nTwo --limt")).?;
+    try testing.expectEqualDeep(BrokenDescription{
+        .owner = .{ .flag = .{ "demo", "remote add", "url" } },
+        .reference = .{ .kind = .unknown_flag, .offset = 8, .line = 2, .column = 5, .text = "--limt" },
+    }, broken);
+}
+
+test "projection: descriptions may cite other programs" {
+    for ([_][]const u8{
+        "Same as `git push --force`",
+        "Same as `demo serve --root a` or --url",
+        "Runs `zig build --summary all | tail`",
+        "Not \\--limt",
+    }) |text| for (std.enums.values(Described)) |place| {
+        var all: Redescribed = undefined;
+        const registry = all.init(place, text);
+        try testing.expectEqual(null, checkDescriptions(registry));
+        var current: [DEFAULT_MAX_BYTES]u8 = undefined;
+        var out: [DEFAULT_MAX_BYTES]u8 = undefined;
+        try testing.expectEqual(0, gate(registry, .{}, "AGENTS.md", try write(registry, .{}, &current), &out).code);
+    };
+}
+
+test "projection: gate gives one line for any name" {
+    var out: [1024]u8 = undefined;
+    var all: Hostile = undefined;
+    const name = "a\r\nb --nope";
+    const registry = all.init(name);
+    for ([_][]const u8{ "", "--nope" }) |description| {
+        var copy = registry;
+        copy.description = description;
+        const text = gate(copy, .{}, "a\nb", "", &out).text;
+        try testing.expectEqual(text.len - 1, std.mem.findScalar(u8, text, '\n').?);
     }
 }
 

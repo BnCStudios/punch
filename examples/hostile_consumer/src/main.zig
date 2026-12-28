@@ -11,7 +11,9 @@ const ROUNDS = 1_000;
 const formats = [_]projection.Format{ .agents_md, .llms_txt };
 
 /// Every description has all that could end a line, cell, span, or comment.
-const nasty = "# a|b\\| `demo nope` ```\n\n## x\r\n<!-- <b> --nope --> [a](b) \x00\x1b[31m\x7f\xff\xc3 \u{2028}\u{202E}| --- |\n\n    demo nope\n~~~";
+const nasty = "# a|b\\| `demo list` ```\n\n## x\r\n<!-- <b> --nope --> [a](b) \x00\x1b[31m\x7f\xff\xc3 \u{2028}\u{202E}| --- |\n\n    demo list\n~~~";
+/// The same, and it cites what does not exist.
+const stale = nasty ++ "\n~~~\n<!-- `demo nope` --nope ";
 
 const demo: Registry = .{
     .name = "demo",
@@ -22,12 +24,12 @@ const demo: Registry = .{
         } },
         .{ .name = "demo.list", .path = "list", .description = "List all", .capabilities = &.{.read_only}, .flags = &.{} },
         // Names like these cannot come from a type.
-        .{ .name = nasty, .path = nasty, .description = null, .capabilities = &.{}, .flags = &.{
-            .{ .name = nasty, .description = null, .type = nasty, .default = null, .required = true, .repeatable = false },
+        .{ .name = stale, .path = stale, .description = null, .capabilities = &.{}, .flags = &.{
+            .{ .name = stale, .description = null, .type = stale, .default = null, .required = true, .repeatable = false },
         } },
     },
-    .tools = &.{.{ .name = nasty, .description = nasty, .capabilities = null, .operations = &.{
-        .{ .name = nasty, .description = nasty, .capabilities = null },
+    .tools = &.{.{ .name = stale, .description = nasty, .capabilities = null, .operations = &.{
+        .{ .name = stale, .description = nasty, .capabilities = null },
     } }},
     .exit_codes = &.{.{ .code = 0, .description = nasty }},
     .error_codes = &.{},
@@ -37,18 +39,19 @@ pub fn main() !void {
     for (formats) |format| {
         var buffer: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
         const text = try projection.write(demo, .{ .format = format }, &buffer);
-        try structure(format, text);
+        try structure(demo, format, text);
+        try staleDescription(format);
         try sizes(format, text);
         try documents(format, text);
         try garbage(format, text);
     }
 }
 
-fn structure(format: projection.Format, text: []const u8) !void {
+fn structure(registry: Registry, format: projection.Format, text: []const u8) !void {
     try expect(std.unicode.utf8ValidateSlice(text));
     try expect(text[text.len - 1] == '\n' and text[text.len - 2] != '\n');
     for (text) |byte| try expect(byte == '\n' or !std.ascii.isControl(byte));
-    try expect(projection.checkReferences(demo, text) == null);
+    try expect(projection.checkReferences(registry, text) == null);
 
     // Nothing but punch starts a heading, a code block, or a row.
     var headings: usize = 0;
@@ -61,6 +64,22 @@ fn structure(format: projection.Format, text: []const u8) !void {
     }
     try expect(headings == @as(usize, if (format == .agents_md) 6 else 4));
     try expect(std.mem.find(u8, text, "not declared") != null);
+}
+
+/// The text stays whole, and an equal file does not hide the citation.
+fn staleDescription(format: projection.Format) !void {
+    var registry = demo;
+    registry.description = stale;
+    var buffer: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    var out: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    const text = try projection.write(registry, .{ .format = format }, &buffer);
+    try structure(registry, format, text);
+    try expect(projection.checkDescriptions(demo) == null);
+    const broken = projection.checkDescriptions(registry) orelse return error.HostileCallPassed;
+    try expect(broken.owner == .program and std.mem.eql(u8, broken.reference.text, "demo nope"));
+    const exit = projection.gate(registry, .{ .format = format }, "a", text, &out);
+    try expect(exit.code == 1);
+    try expect(std.mem.eql(u8, exit.text, "a: description of demo: unknown command: demo nope\n"));
 }
 
 fn sizes(format: projection.Format, text: []const u8) !void {
