@@ -1,28 +1,12 @@
 //! What a program offers to its callers, as plain data: the commands and flags
 //! of its command line, its MCP tools, and its exit and error codes.
 //!
-//! `manifest.zig` and `projection.zig` write texts from a `Registry`. Every
-//! list in it is sorted by name in byte order, so the order of declarations
-//! does not show.
-//!
-//! `of` derives a `Registry` from types. Capabilities stand beside the
-//! descriptions, see `docs.zig`. A union of commands or operations has a tuple
-//! of tags for each member that declares them, and the struct of a program
-//! without subcommands, or the input of a tool, has just one tuple:
-//!
-//!     pub const capabilities = .{ .serve = .{ .network, .read_only } };
-//!     pub const capabilities = .{.read_only};
-//!
-//! The operations of a tool are the members of every tagged union that is the
-//! type of a field of its input, directly or in optionals, slices, and arrays.
-//! A tool without a tuple of its own gets the capabilities that cover all of
-//! its operations, or null when one of them does not declare any. A union
-//! further inside of the input has no operations in the registry, so it makes
-//! that null too. A tuple of the tool then has to speak for that union, but for
-//! an undeclared operation only `.{ .mutating, .network }` is accepted.
+//! `of` derives a `Registry` from types, and `manifest.zig` and `projection.zig`
+//! write texts from it. Every list in it is sorted by name in byte order, so the
+//! order of declarations does not show.
 //!
 //! Capabilities are what the program says about itself. Nothing here can check
-//! or enforce them.
+//! or enforce them. `Capability` tells how to declare them.
 
 const std = @import("std");
 const cli = @import("cli.zig");
@@ -32,6 +16,14 @@ const mcp = @import("mcp.zig");
 
 /// What a command does to the world outside of it. Every command is either
 /// `read_only` or `mutating`, and may use the `network` on top of that.
+///
+/// They stand beside the descriptions, see `docs.zig`. A union of commands or
+/// operations has a tuple of tags for each member that declares them, and the
+/// struct of a program without subcommands, or the input of a tool, has just one
+/// tuple:
+///
+///     pub const capabilities = .{ .serve = .{ .network, .read_only } };
+///     pub const capabilities = .{.read_only};
 pub const Capability = enum { mutating, network, read_only };
 
 /// Describes a program by its types.
@@ -67,6 +59,67 @@ pub const Registry = struct {
     /// Sorted by code.
     exit_codes: []const ExitCode,
     error_codes: []const ErrorCode,
+
+    /// Checks what `of` promises about its result, for a registry that was
+    /// written or changed by hand. The first broken promise is the error.
+    pub fn assertInvariants(registry: Registry) InvariantError!void {
+        if (!isName(registry.name)) return error.InvalidName;
+        try requireOrder(registry.commands, "name");
+        try requireOrder(registry.tools, "name");
+        try requireOrder(registry.exit_codes, "code");
+        try requireOrder(registry.error_codes, "name");
+
+        for (registry.commands) |command| {
+            try requirePath(registry, command);
+            try requireCapabilities(command.capabilities);
+            try requireOrder(command.flags, "name");
+            for (command.flags) |flag| {
+                if (flag.name.len == 0) return error.InvalidName;
+                if (flag.required and (flag.default != null or flag.repeatable)) return error.InvalidFlag;
+            }
+        }
+        for (registry.tools) |tool| {
+            var parts = std.mem.splitScalar(u8, tool.name, '.');
+            while (parts.next()) |part| if (!isName(part)) return error.InvalidName;
+            for (registry.commands) |command| {
+                if (std.mem.eql(u8, command.name, tool.name)) return error.RepeatedName;
+            }
+            try requireCapabilities(tool.capabilities);
+            try requireOrder(tool.operations, "name");
+            for (tool.operations) |operation| {
+                try requireCapabilities(operation.capabilities);
+                // An operation that declares nothing may do anything.
+                const needed = operation.capabilities orelse ordered(true, true);
+                for (needed) |capability| {
+                    if (capability == .read_only) continue;
+                    if (tool.capabilities) |given| if (!has(given, capability)) return error.UncoveredOperation;
+                }
+            }
+        }
+        for ([_]u8{ 0, 2 }) |code| if (!hasExitCode(registry, code)) return error.UnlistedExitCode;
+        for (registry.error_codes) |error_code| {
+            if (!hasExitCode(registry, error_code.exit_code)) return error.UnlistedExitCode;
+        }
+    }
+};
+
+pub const InvariantError = error{
+    /// Not made of ASCII letters, digits, `_`, and `-`, or a flag without a name.
+    InvalidName,
+    /// The name of a command is not the program and its path.
+    InvalidPath,
+    /// Required, although it has a default or is repeatable.
+    InvalidFlag,
+    /// Not sorted, or not exactly one of `read_only` and `mutating`.
+    InvalidCapabilities,
+    /// The operation of a tool does more than the tool declares.
+    UncoveredOperation,
+    /// A list is not sorted, or an item is in it twice.
+    Unsorted,
+    /// A tool has the name of a command.
+    RepeatedName,
+    /// 0, 2, or the exit code of an error code is missing.
+    UnlistedExitCode,
 };
 
 /// A command that can run. One that only has subcommands is not listed.
@@ -117,6 +170,14 @@ pub const Operation = struct {
 /// The names of commands and tools are what a policy matches, by the whole name
 /// or by a prefix such as `demo.remote.*`. So they are unique, and consist of
 /// ASCII letters, digits, `_`, and `-` in parts between single dots.
+///
+/// The operations of a tool are the members of every tagged union that is the
+/// type of a field of its input, directly or in optionals, slices, and arrays.
+/// A tool without a tuple of its own gets the capabilities that cover all of
+/// its operations, or null when one of them does not declare any. A union
+/// further inside of the input has no operations in the registry, so it makes
+/// that null too. A tuple of the tool then has to speak for that union, but for
+/// an undeclared operation only `.{ .mutating, .network }` is accepted.
 pub fn of(comptime program: Program) Registry {
     return comptime registry: {
         @setEvalBranchQuota(100_000_000);
@@ -324,7 +385,7 @@ fn Innermost(comptime Field: type) type {
 }
 
 /// In byte order.
-fn ordered(comptime mutating: bool, comptime network: bool) []const Capability {
+fn ordered(mutating: bool, network: bool) []const Capability {
     if (!mutating) return if (network) &.{ .network, .read_only } else &.{.read_only};
     return if (network) &.{ .mutating, .network } else &.{.mutating};
 }
@@ -465,6 +526,40 @@ fn repeated(comptime items: anytype, comptime key: []const u8) ?Item(items) {
 
 fn Item(comptime items: anytype) type {
     return std.meta.Elem(@TypeOf(items));
+}
+
+fn requireOrder(items: anytype, comptime key: []const u8) InvariantError!void {
+    if (items.len == 0) return;
+    for (items[0 .. items.len - 1], items[1..]) |item, next| {
+        if (!isLess(@field(item, key), @field(next, key))) return error.Unsorted;
+    }
+}
+
+fn requirePath(registry: Registry, command: Command) InvariantError!void {
+    if (!std.mem.startsWith(u8, command.name, registry.name)) return error.InvalidPath;
+    const rest = command.name[registry.name.len..];
+    if (command.path.len == 0) {
+        // The only command of a program without subcommands.
+        if (rest.len > 0 or registry.commands.len > 1) return error.InvalidPath;
+        return;
+    }
+    if (rest.len != command.path.len + 1 or rest[0] != '.') return error.InvalidPath;
+    for (rest[1..], command.path) |dotted, byte| {
+        if (dotted != @as(u8, if (byte == ' ') '.' else byte)) return error.InvalidPath;
+    }
+    var words = std.mem.splitScalar(u8, command.path, ' ');
+    while (words.next()) |word| if (!isName(word)) return error.InvalidName;
+}
+
+fn requireCapabilities(capabilities: ?[]const Capability) InvariantError!void {
+    const given = capabilities orelse return;
+    const expected = ordered(has(given, .mutating), has(given, .network));
+    if (!std.mem.eql(Capability, given, expected)) return error.InvalidCapabilities;
+}
+
+fn hasExitCode(registry: Registry, code: u8) bool {
+    for (registry.exit_codes) |exit_code| if (exit_code.code == code) return true;
+    return false;
 }
 
 const testing = std.testing;
@@ -799,4 +894,61 @@ test "registry: rejects repeated names and codes" {
         .exit_codes = &.{three},
         .error_codes = &.{.{ .name = "Late", .exit_code = 3 }},
     }));
+}
+
+test "registry: assertInvariants finds each broken promise" {
+    const Expected = InvariantError!void;
+    const add: Command = .{ .name = "demo.add", .path = "add", .description = null, .capabilities = null, .flags = &.{} };
+    const flag: Flag = .{ .name = "url", .description = null, .type = "string", .default = null, .required = true, .repeatable = false };
+    const undo: Operation = .{ .name = "undo", .description = null, .capabilities = null };
+    const tool: Tool = .{ .name = "files", .description = "", .capabilities = null, .operations = &.{undo} };
+    const codes = [_]ExitCode{ .{ .code = 0, .description = "" }, .{ .code = 2, .description = "" } };
+    const good: Registry = .{
+        .name = "demo",
+        .description = "",
+        .commands = &.{add},
+        .tools = &.{tool},
+        .exit_codes = &codes,
+        .error_codes = &.{.{ .name = "Usage", .exit_code = 2 }},
+    };
+    try good.assertInvariants();
+
+    // `good` or one of its items with other values in some fields.
+    const with = struct {
+        fn with(item: anytype, changes: anytype) @TypeOf(item) {
+            var result = item;
+            inline for (@typeInfo(@TypeOf(changes)).@"struct".field_names) |name| @field(result, name) = @field(changes, name);
+            return result;
+        }
+    }.with;
+    const Case = struct { Expected, Registry };
+    // At compile time, so that the lists inside of `with` stay valid.
+    const cases = comptime [_]Case{
+        .{ error.InvalidName, with(good, .{ .name = "" }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .name = "demo.a..b", .path = "a  b" })} }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "" })} })} }) },
+        .{ error.InvalidName, with(good, .{ .tools = &.{with(tool, .{ .name = "files." })} }) },
+        .{ error.InvalidPath, with(good, .{ .name = "other" }) },
+        .{ error.InvalidPath, with(good, .{ .commands = &.{with(add, .{ .path = "rm" })} }) },
+        .{ error.InvalidPath, with(good, .{ .commands = &.{ with(add, .{ .name = "demo", .path = "" }), add } }) },
+        .{ {}, with(good, .{ .commands = &.{with(add, .{ .name = "demo", .path = "" })} }) },
+        .{ error.InvalidFlag, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .default = "1" })} })} }) },
+        .{ error.InvalidFlag, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .repeatable = true })} })} }) },
+        .{ error.InvalidCapabilities, with(good, .{ .commands = &.{with(add, .{ .capabilities = &.{} })} }) },
+        .{ error.InvalidCapabilities, with(good, .{ .commands = &.{with(add, .{ .capabilities = &.{ .read_only, .network } })} }) },
+        .{ error.InvalidCapabilities, with(good, .{ .commands = &.{with(add, .{ .capabilities = &.{ .mutating, .read_only } })} }) },
+        .{ error.UncoveredOperation, with(good, .{ .tools = &.{with(tool, .{ .capabilities = &.{.mutating} })} }) },
+        .{ {}, with(good, .{ .tools = &.{with(tool, .{ .capabilities = &.{ .mutating, .network } })} }) },
+        .{ error.Unsorted, with(good, .{ .commands = &.{ add, add } }) },
+        .{ error.Unsorted, with(good, .{ .commands = &.{with(add, .{ .flags = &.{ flag, flag } })} }) },
+        .{ error.Unsorted, with(good, .{ .tools = &.{with(tool, .{ .operations = &.{ undo, with(undo, .{ .name = "add" }) } })} }) },
+        .{ error.Unsorted, with(good, .{ .exit_codes = &.{ codes[1], codes[0] } }) },
+        .{ error.RepeatedName, with(good, .{ .tools = &.{with(tool, .{ .name = "demo.add" })} }) },
+        .{ error.UnlistedExitCode, with(good, .{ .exit_codes = codes[0..1], .error_codes = &.{} }) },
+        .{ error.UnlistedExitCode, with(good, .{ .error_codes = &.{ErrorCode{ .name = "Usage", .exit_code = 3 }} }) },
+    };
+    for (cases, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try testing.expectEqual(case[0], case[1].assertInvariants());
+    }
 }

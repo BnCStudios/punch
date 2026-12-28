@@ -1,38 +1,12 @@
 //! Markdown for agents, written from a `Registry`, and checks that keep such
 //! texts true.
 //!
-//! `write` gives an `AGENTS.md` or an `llms.txt`. `check` compares one with the
-//! file in the repository, and `checkReferences` finds commands and flags in any
-//! Markdown that the program does not have. `checkDescriptions` does the same in
-//! the descriptions of the program itself. `gate` and `gateReferences` turn these
-//! into the result of a `--check` flag. The caller reads and writes files.
-//!
-//! What counts as a reference, for a program `demo`:
-//!
-//! - Code is a code span, an indented block, or a fenced block without a
-//!   language or with that of a shell. In a fenced block a `\` at the end of a
-//!   line continues the command.
-//! - Code that starts with `demo`, or `$ demo`, names a command and then flags of
-//!   that command: `demo remote add --url=a --force`. Values are skipped. A new
-//!   command starts after `|`, `&`, and `;`, and `#` starts a comment. After
-//!   `<name>`, `[options]`, `...`, or `*` any command below the ones named so far
-//!   is meant. `--` ends the flags.
-//! - Code that starts with `demo.` and has only letters, digits, `.`, `_`, and
-//!   `-` is the dotted name of a command, as in `demo.remote.add`, or of a tool.
-//!   Write a file name like that as `./demo.toml`.
-//! - A flag of a command must be a whole word, or have a `=` or `...` after it.
-//!   So `demo add --url-` and `demo add --2fa` are not flags of any command.
-//! - A `--flag` in the text, or at the start of code, is a flag of any command.
-//!   `--server.*` stands for every flag that starts so. Write `\--flag` in the
-//!   text for a flag of another program, or for a word after a dash.
-//! - `--help` and `-h` belong to every command. `--agent-manifest` is only for
-//!   the program, as its single argument: `demo --agent-manifest`.
-//!
-//! All other code, such as `zig build --summary all`, and HTML comments are
-//! skipped. Links and other HTML are read as text.
-//!
-//! A doc comment follows the same rules. To cite a flag of another program there,
-//! write its command line as a code span, such as `git push --force`.
+//! `write` gives an `AGENTS.md` or an `llms.txt`, and `check` compares one with
+//! the file in the repository. `checkReferences` finds commands and flags in any
+//! Markdown that the program does not have, and says what counts as one.
+//! `checkDescriptions` does the same in the descriptions of the program itself.
+//! `gate` and `gateReferences` turn these into the result of a `--check` flag.
+//! The caller reads and writes files.
 
 const std = @import("std");
 const cli = @import("cli.zig");
@@ -88,6 +62,29 @@ pub fn size(registry: Registry, format: Format) usize {
     var text: Text = .{ .out = &.{} };
     writeAll(registry, format, &text);
     return text.len;
+}
+
+pub const InvariantError = error{
+    /// Larger than `max_bytes`.
+    OverBudget,
+    /// Not the number of bytes that `size` gives.
+    WrongSize,
+    /// Not UTF-8, or it has a control character besides line feeds, or does not
+    /// end with exactly one of them.
+    InvalidText,
+    /// It cites what the program does not have.
+    BrokenReference,
+};
+
+/// Checks what `write` promises about its result `text`, whatever the texts in
+/// the registry are. `check` compares the contents.
+pub fn assertInvariants(registry: Registry, options: Options, text: []const u8) InvariantError!void {
+    if (text.len > options.max_bytes) return error.OverBudget;
+    if (text.len != size(registry, options.format)) return error.WrongSize;
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidText;
+    for (text) |byte| if (byte != '\n' and std.ascii.isControl(byte)) return error.InvalidText;
+    if (!std.mem.endsWith(u8, text, "\n") or std.mem.endsWith(u8, text, "\n\n")) return error.InvalidText;
+    if (checkReferences(registry, text) != null) return error.BrokenReference;
 }
 
 /// Keeps what fits, and counts the rest.
@@ -456,8 +453,34 @@ pub const BrokenReference = struct {
 };
 
 /// Finds the first reference in a Markdown text that the program does not have.
-/// The top of this file describes what a reference is. The text of `write` has
-/// no broken ones.
+/// The text of `write` has no broken ones.
+///
+/// What counts as a reference, for a program `demo`:
+///
+/// - Code is a code span, an indented block, or a fenced block without a
+///   language or with that of a shell. In a fenced block a `\` at the end of a
+///   line continues the command.
+/// - Code that starts with `demo`, or `$ demo`, names a command and then flags of
+///   that command: `demo remote add --url=a --force`. Values are skipped. A new
+///   command starts after `|`, `&`, and `;`, and `#` starts a comment. After
+///   `<name>`, `[options]`, `...`, or `*` any command below the ones named so far
+///   is meant. `--` ends the flags.
+/// - Code that starts with `demo.` and has only letters, digits, `.`, `_`, and
+///   `-` is the dotted name of a command, as in `demo.remote.add`, or of a tool.
+///   Write a file name like that as `./demo.toml`.
+/// - A flag of a command must be a whole word, or have a `=` or `...` after it.
+///   So `demo add --url-` and `demo add --2fa` are not flags of any command.
+/// - A `--flag` in the text, or at the start of code, is a flag of any command.
+///   `--server.*` stands for every flag that starts so. Write `\--flag` in the
+///   text for a flag of another program, or for a word after a dash.
+/// - `--help` and `-h` belong to every command. `--agent-manifest` is only for
+///   the program, as its single argument: `demo --agent-manifest`.
+///
+/// All other code, such as `zig build --summary all`, and HTML comments are
+/// skipped. Links and other HTML are read as text.
+///
+/// A doc comment follows the same rules. To cite a flag of another program there,
+/// write its command line as a code span, such as `git push --force`.
 pub fn checkReferences(registry: Registry, text: []const u8) ?BrokenReference {
     var scan: Scan = .{ .registry = registry, .text = text };
     const broken = scan.run() orelse return null;
@@ -1406,16 +1429,24 @@ fn expectStructure(raw: []const u8) !void {
         for ([_]Registry{ described, all.init(raw) }) |registry| {
             const text = try write(registry, options, &out);
             errdefer std.debug.print("{any} gives:\n{s}\n", .{ raw, text });
-            try testing.expect(std.unicode.utf8ValidateSlice(text));
-            for (text) |byte| try testing.expect(byte == '\n' or !std.ascii.isControl(byte));
-            try testing.expect(std.mem.endsWith(u8, text, "\n") and !std.mem.endsWith(u8, text, "\n\n"));
-            try testing.expectEqual(null, checkReferences(registry, text));
+            try assertInvariants(registry, options, text);
         }
         if (std.mem.trim(u8, raw, WHITESPACE).len == 0) continue;
         // The lines and cells are the same as with a plain text.
         const actual = shape(try write(all.init(raw), options, &out));
         try testing.expectEqual(shape(try write(plain.init("x"), options, &out)), actual);
     }
+}
+
+test "projection: assertInvariants finds each broken promise" {
+    const minimal: Registry = .{ .name = "demo", .description = "", .commands = &.{}, .tools = &.{}, .exit_codes = &.{}, .error_codes = &.{} };
+    try assertInvariants(minimal, .{}, "# demo\n");
+    try testing.expectError(error.OverBudget, assertInvariants(minimal, .{ .max_bytes = 6 }, "# demo\n"));
+    try testing.expectError(error.WrongSize, assertInvariants(minimal, .{}, "# demo"));
+    for ([_][]const u8{ "# dem\xff\n", "# dem\r\n", "# demo.", "# dem\n\n" }) |text| {
+        try testing.expectError(error.InvalidText, assertInvariants(minimal, .{}, text));
+    }
+    try testing.expectError(error.BrokenReference, assertInvariants(minimal, .{}, "a --bc\n"));
 }
 
 /// Lines, and separators of cells.

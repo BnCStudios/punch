@@ -2,17 +2,9 @@
 //! schemas.
 //!
 //! A type describes its members with `pub const descriptions`, which has a
-//! string for each member that needs one. The compiler does not expose doc
-//! comments to a program, so `docs` reads them from the source text:
-//!
-//!     const Options = struct {
-//!         /// Port to listen on
-//!         port: u16 = 8080,
-//!
-//!         pub const descriptions = punch.docs(@embedFile("main.zig"), "Options");
-//!     };
-//!
-//! Without doc comments, write `pub const descriptions = .{ .port = "..." }`.
+//! string for each member that needs one, as in `.{ .port = "..." }`. The
+//! compiler does not expose doc comments to a program, so `docs` reads them from
+//! the source text.
 
 const std = @import("std");
 
@@ -21,6 +13,13 @@ const std = @import("std");
 /// constants or fields, such as `"Command.serve"`, from the top level of the
 /// file, so types inside functions are out of reach. This runs at compile time
 /// and leaves nothing of `source` in the program.
+///
+///     const Options = struct {
+///         /// Port to listen on
+///         port: u16 = 8080,
+///
+///         pub const descriptions = punch.docs(@embedFile("main.zig"), "Options");
+///     };
 pub fn docs(comptime source: [:0]const u8, comptime path: []const u8) Docs(source, path) {
     return .{};
 }

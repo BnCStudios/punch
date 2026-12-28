@@ -1,5 +1,10 @@
 # punch
 
+Most programs describe the same thing several times: once in the code that reads
+the flags, again in the help text, and again in the docs, until the copies stop
+agreeing. With punch you write one Zig type, and the rest is made from it when
+the program compiles, so there is no second copy to go out of date.
+
 Command line flags, JSON, HTTP routes, MCP tool schemas, and a manifest and docs
 for agents, derived at compile time from plain Zig types. One type is the parser,
 the encoder, the usage text, and the schema.
@@ -297,6 +302,11 @@ test "projection" {
 - `zig build check-wasm` - compile every module for `wasm32-freestanding`
 - `zig build audit` - the tests in Debug and ReleaseSafe, the freestanding checks,
   [a program that must not compile](examples/undocumented.zig), and the steps below
+- `zig build chaos` - random changes to registries and their texts, with fixed
+  seeds. After each one, `assertInvariants` must hold. A failure prints its seed
+- `zig build audit-map` - print the modules, build steps, and entrypoints
+- `zig build audit-boundaries` - the license, security policy, and attributes are
+  there, and no private files
 - `zig build consumer-smoke` - [a package that depends on punch](examples/consumer_smoke/src/main.zig)
 - `zig build hostile-consumer` - [one that treats it badly](examples/hostile_consumer/src/main.zig),
   and a search for allocators in a linked freestanding program
@@ -305,7 +315,8 @@ test "projection" {
 - `git config core.hooksPath .githooks` - check commits, and run the audit
   before a push
 
-The supported types are listed at the top of each file in `src/`.
+The supported types are listed in the doc comments of each file in
+`src/`. Agents can start at [AGENTS.md](AGENTS.md).
 
 ## Security
 

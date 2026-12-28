@@ -17,6 +17,7 @@ pub const registry = @import("registry.zig");
 
 test {
     _ = cli;
+    _ = @import("chaos.zig");
     _ = @import("docs.zig");
     _ = @import("fields.zig");
     _ = http;
@@ -35,7 +36,7 @@ test "no module depends on the HTTP implementation of the standard library" {
         "cli.zig",       "docs.zig",    "fields.zig",     "http.zig",
         "json.zig",      "mcp.zig",     "manifest.zig",   "registry.zig",
         "multipart.zig", "percent.zig", "projection.zig", "root.zig",
-        "storage.zig",
+        "storage.zig",   "chaos.zig",
     }) |name| {
         try std.testing.expectEqual(null, std.mem.find(u8, @embedFile(name), "std" ++ ".http"));
     }

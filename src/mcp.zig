@@ -1,25 +1,14 @@
-//! Comptime MCP tool definitions derived from typed operation unions.
+//! Comptime MCP tool definitions derived from typed operation unions. A tool
+//! takes one struct, see `Tool`, and everything is a string constant at run time.
 //!
-//! A tool takes one struct. Its operations are a `union(enum)` with one field
-//! per operation, whose payload is `void` or a struct of arguments, so a call
-//! looks like `{"ops":[{"rename":{"from":"a","to":"b"}}]}`. That is also the
-//! form `punch.json` and `std.json` read and write for such a union.
-//!
-//! In `.full` mode the schema spells out the arguments of every operation. In
-//! `.compact` mode it lists only the names, with `propertyNames`, and the caller
-//! serves `describe` on demand for the arguments of one operation. Decoding is
-//! the same in both modes, so the shorter schema does not accept less strictly.
-//!
-//! A struct or union may declare `pub const descriptions = .{ .field = "..." }`,
-//! or take them from its doc comments, see `docs.zig`.
 //! Supported types: `bool`, integers, floats, exhaustive enums, `[]const u8` as
 //! a string, slices, arrays, nested structs, unions, and optionals of these. As
 //! in `std.json`, only a field with a default may be left out, and an optional
 //! accepts `null`. `punch.json` takes all that a schema allows, and also lets an
 //! optional without a default be left out.
 //!
-//! Everything is a string constant at run time. Types are expanded from an
-//! explicit stack, so nesting needs no recursion.
+//! A struct or union may declare `pub const descriptions = .{ .field = "..." }`,
+//! or take them from its doc comments, see `docs.zig`.
 
 const std = @import("std");
 const docs = @import("docs.zig");
@@ -33,8 +22,16 @@ pub const MAX_PENDING = 4096;
 /// error.
 pub const MAX_PARTS = 64 * 1024;
 
+/// In `.full` mode the schema spells out the arguments of every operation. In
+/// `.compact` mode it lists only the names, with `propertyNames`, and the caller
+/// serves `describe` on demand for the arguments of one operation. Decoding is
+/// the same in both modes, so the shorter schema does not accept less strictly.
 pub const Mode = enum { full, compact };
 
+/// The operations of a tool are a `union(enum)` with one field per operation,
+/// whose payload is `void` or a struct of arguments, so a call looks like
+/// `{"ops":[{"rename":{"from":"a","to":"b"}}]}`. That is also the form
+/// `punch.json` and `std.json` read and write for such a union.
 pub const Tool = struct {
     name: []const u8,
     description: []const u8,
@@ -138,6 +135,7 @@ const Stack = struct {
     }
 };
 
+/// Types are expanded from an explicit stack, so nesting needs no recursion.
 fn expand(comptime out: *Parts, comptime Root: type, comptime mode: Mode) void {
     var stack: Stack = .{};
     stack.push(.{ .value = .{ .T = Root } });
