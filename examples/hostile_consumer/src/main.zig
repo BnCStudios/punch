@@ -1,0 +1,161 @@
+//! Treats punch badly: texts that try to break the output, buffers that are too
+//! small, and garbage. Any wrong result is an error, so the exit code is the
+//! result of the test.
+
+const std = @import("std");
+const punch = @import("punch");
+const projection = punch.projection;
+const Registry = punch.registry.Registry;
+
+const ROUNDS = 1_000;
+const formats = [_]projection.Format{ .agents_md, .llms_txt };
+
+/// Every description has all that could end a line, cell, span, or comment.
+const nasty = "# a|b\\| `demo nope` ```\n\n## x\r\n<!-- <b> --nope --> [a](b) \x00\x1b[31m\x7f\xff\xc3 \u{2028}\u{202E}| --- |\n\n    demo nope\n~~~";
+
+const demo: Registry = .{
+    .name = "demo",
+    .description = nasty,
+    .commands = &.{
+        .{ .name = "demo.add", .path = "add", .description = nasty, .capabilities = null, .flags = &.{
+            .{ .name = "url", .description = nasty, .type = "a|b", .default = nasty, .required = false, .repeatable = true },
+        } },
+        .{ .name = "demo.list", .path = "list", .description = "List all", .capabilities = &.{.read_only}, .flags = &.{} },
+        // Names like these cannot come from a type.
+        .{ .name = nasty, .path = nasty, .description = null, .capabilities = &.{}, .flags = &.{
+            .{ .name = nasty, .description = null, .type = nasty, .default = null, .required = true, .repeatable = false },
+        } },
+    },
+    .tools = &.{.{ .name = nasty, .description = nasty, .capabilities = null, .operations = &.{
+        .{ .name = nasty, .description = nasty, .capabilities = null },
+    } }},
+    .exit_codes = &.{.{ .code = 0, .description = nasty }},
+    .error_codes = &.{},
+};
+
+pub fn main() !void {
+    for (formats) |format| {
+        var buffer: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+        const text = try projection.write(demo, .{ .format = format }, &buffer);
+        try structure(format, text);
+        try sizes(format, text);
+        try documents(format, text);
+        try garbage(format, text);
+    }
+}
+
+fn structure(format: projection.Format, text: []const u8) !void {
+    try expect(std.unicode.utf8ValidateSlice(text));
+    try expect(text[text.len - 1] == '\n' and text[text.len - 2] != '\n');
+    for (text) |byte| try expect(byte == '\n' or !std.ascii.isControl(byte));
+    try expect(projection.checkReferences(demo, text) == null);
+
+    // Nothing but punch starts a heading, a code block, or a row.
+    var headings: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "#")) headings += 1;
+        try expect(!std.mem.startsWith(u8, line, "    "));
+        try expect(!std.mem.startsWith(u8, line, "```") and !std.mem.startsWith(u8, line, "~~~"));
+        if (std.mem.startsWith(u8, line, "|")) try expect(std.mem.endsWith(u8, line, " |"));
+    }
+    try expect(headings == @as(usize, if (format == .agents_md) 6 else 4));
+    try expect(std.mem.find(u8, text, "not declared") != null);
+}
+
+fn sizes(format: projection.Format, text: []const u8) !void {
+    var buffer: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    const exact: projection.Options = .{ .format = format, .max_bytes = text.len };
+    try expect(projection.size(demo, format) == text.len);
+    try expect(std.mem.eql(u8, text, try projection.write(demo, exact, buffer[0..text.len])));
+    // Every smaller buffer fails, and nothing is written after its end.
+    for (0..text.len) |len| {
+        buffer[len] = 0xaa;
+        try expectError(error.NoSpaceLeft, projection.write(demo, exact, buffer[0..len]));
+        try expect(buffer[len] == 0xaa);
+    }
+    for ([_]usize{ 0, 1, text.len - 1 }) |max_bytes| {
+        const small: projection.Options = .{ .format = format, .max_bytes = max_bytes };
+        try expectError(error.OverBudget, projection.write(demo, small, &buffer));
+        try expectError(error.OverBudget, projection.write(demo, small, &.{}));
+        try expect(projection.gate(demo, small, "a", text, &buffer).code == 1);
+        try expect(projection.gate(demo, small, "a", text, &.{}).code == 1);
+    }
+}
+
+fn documents(format: projection.Format, text: []const u8) !void {
+    const options: projection.Options = .{ .format = format };
+    var out: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    var copy: [2 * projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    try expect(projection.gate(demo, options, "a", text, &out).code == 0);
+
+    for (0..text.len) |len| {
+        const drift = projection.check(text, text[0..len]) orelse return error.HostileCallPassed;
+        try expect(drift.offset == len and drift.ended == .actual);
+        try expect(projection.gate(demo, options, "a", text[0..len], &out).code == 1);
+    }
+    @memcpy(copy[0..text.len], text);
+    for (copy[0..text.len], 0..) |*byte, i| {
+        byte.* ^= 1;
+        defer byte.* ^= 1;
+        const drift = projection.check(text, copy[0..text.len]) orelse return error.HostileCallPassed;
+        try expect(drift.offset == i and drift.ended == .neither);
+    }
+
+    // What an editor may do to a file.
+    var len: usize = 0;
+    for (text) |byte| {
+        if (byte == '\n') {
+            copy[len] = '\r';
+            len += 1;
+        }
+        copy[len] = byte;
+        len += 1;
+    }
+    try expect(projection.gate(demo, options, "a", copy[0..len], &out).code == 1);
+    @memcpy(copy[0..3], "\u{FEFF}");
+    @memcpy(copy[3..][0..text.len], text);
+    try expect(projection.gate(demo, options, "a", copy[0 .. text.len + 3], &out).code == 1);
+}
+
+fn garbage(format: projection.Format, text: []const u8) !void {
+    var prng: std.Random.DefaultPrng = .init(0x70756e6368);
+    const random = prng.random();
+    var out: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    var copy: [projection.DEFAULT_MAX_BYTES]u8 = undefined;
+    for (0..ROUNDS) |_| {
+        const bytes = copy[0..random.uintLessThan(usize, 256)];
+        random.bytes(bytes);
+        try expect(projection.check(text, bytes) != null);
+        try references(bytes);
+
+        // Parts of the real text in a random order.
+        var len: usize = 0;
+        while (len < 256) {
+            const start = random.uintLessThan(usize, text.len);
+            const part = text[start..][0..@min(random.uintLessThan(usize, 48), text.len - start)];
+            @memcpy(copy[len..][0..part.len], part);
+            len += part.len;
+        }
+        try references(copy[0..len]);
+        const exit = projection.gate(demo, .{ .format = format }, "a", copy[0..len], &out);
+        try expect(exit.code == 1 and std.mem.countScalar(u8, exit.text, '\n') == 1);
+    }
+}
+
+/// The result of `checkReferences` must be a part of `text`.
+fn references(text: []const u8) !void {
+    const broken = projection.checkReferences(demo, text) orelse return;
+    try expect(broken.text.len > 0);
+    try expect(broken.text.ptr == text[broken.offset..].ptr);
+    try expect(broken.offset + broken.text.len <= text.len);
+    try expect(broken.line == 1 + std.mem.countScalar(u8, text[0..broken.offset], '\n'));
+}
+
+fn expect(ok: bool) !void {
+    if (!ok) return error.HostileCallPassed;
+}
+
+fn expectError(expected: anyerror, result: anytype) !void {
+    if (result) |_| return error.HostileCallPassed else |err| if (err != expected) return err;
+}
