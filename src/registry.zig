@@ -74,7 +74,7 @@ pub const Registry = struct {
             try requireCapabilities(command.capabilities);
             try requireOrder(command.flags, "name");
             for (command.flags) |flag| {
-                if (flag.name.len == 0) return error.InvalidName;
+                if (!fields.isName(flag.name)) return error.InvalidName;
                 if (flag.required and (flag.default != null or flag.repeatable)) return error.InvalidFlag;
             }
         }
@@ -104,7 +104,8 @@ pub const Registry = struct {
 };
 
 pub const InvariantError = error{
-    /// Not made of ASCII letters, digits, `_`, and `-`, or a flag without a name.
+    /// Not made of ASCII letters, digits, `_`, and `-`, or a flag with a name
+    /// that no field may have, see `fields.isName`.
     InvalidName,
     /// The name of a command is not the program and its path.
     InvalidPath,
@@ -927,6 +928,13 @@ test "registry: assertInvariants finds each broken promise" {
         .{ error.InvalidName, with(good, .{ .name = "" }) },
         .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .name = "demo.a..b", .path = "a  b" })} }) },
         .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "" })} })} }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "a b" })} })} }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "a=b" })} })} }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "a\n" })} })} }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "\u{e9}" })} })} }) },
+        .{ error.InvalidName, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = &@as([fields.MAX_NAME_BYTES + 1]u8, @splat('n')) })} })} }) },
+        .{ {}, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = &@as([fields.MAX_NAME_BYTES]u8, @splat('n')) })} })} }) },
+        .{ {}, with(good, .{ .commands = &.{with(add, .{ .flags = &.{with(flag, .{ .name = "listen.port" })} })} }) },
         .{ error.InvalidName, with(good, .{ .tools = &.{with(tool, .{ .name = "files." })} }) },
         .{ error.InvalidPath, with(good, .{ .name = "other" }) },
         .{ error.InvalidPath, with(good, .{ .commands = &.{with(add, .{ .path = "rm" })} }) },

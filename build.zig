@@ -112,10 +112,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/audit.zig"),
         .target = b.graph.host,
     }) });
-    const boundaries = runAuditor(b, auditor, "boundaries");
+    const auditor_tests = b.addRunArtifact(b.addTest(.{ .name = "audit-tool", .root_module = auditor.root_module }));
+    test_step.dependOn(&auditor_tests.step);
+    audit_step.dependOn(&auditor_tests.step);
     const boundaries_step = b.step("audit-boundaries", "Check that the files of an open source project are there, and no private ones");
-    boundaries_step.dependOn(&boundaries.step);
-    audit_step.dependOn(boundaries_step);
+    boundaries_step.dependOn(&runAuditor(b, auditor, "boundaries").step);
+    // It reads the caches too, so in `audit` it waits until nothing writes them.
+    const last = runAuditor(b, auditor, "boundaries");
+    for (audit_step.dependencies.items) |step| last.step.dependOn(step);
+    audit_step.dependOn(&last.step);
 
     const map = runAuditor(b, auditor, "map");
     b.step("audit-map", "Print the modules, build steps, and entrypoints").dependOn(&map.step);

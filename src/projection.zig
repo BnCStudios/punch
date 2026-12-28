@@ -81,8 +81,9 @@ pub const InvariantError = error{
 pub fn assertInvariants(registry: Registry, options: Options, text: []const u8) InvariantError!void {
     if (text.len > options.max_bytes) return error.OverBudget;
     if (text.len != size(registry, options.format)) return error.WrongSize;
-    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidText;
-    for (text) |byte| if (byte != '\n' and std.ascii.isControl(byte)) return error.InvalidText;
+    const view = std.unicode.Utf8View.init(text) catch return error.InvalidText;
+    var points = view.iterator();
+    while (points.nextCodepoint()) |point| if (point != '\n' and isControl(point)) return error.InvalidText;
     if (!std.mem.endsWith(u8, text, "\n") or std.mem.endsWith(u8, text, "\n\n")) return error.InvalidText;
     if (checkReferences(registry, text) != null) return error.BrokenReference;
 }
@@ -128,7 +129,7 @@ fn writeAll(registry: Registry, format: Format, text: *Text) void {
     text.add("# ");
     addText(registry, registry.name, .inside, text);
     text.add("\n");
-    if (registry.description.len > 0) {
+    if (!isBlank(registry.description)) {
         text.add(if (format == .llms_txt) "\n> " else "\n");
         addText(registry, registry.description, .line_start, text);
         text.add("\n");
@@ -265,7 +266,7 @@ fn addCell(registry: Registry, description: ?[]const u8, text: *Text) void {
 
 /// The end of a list item.
 fn addNote(registry: Registry, description: ?[]const u8, text: *Text) void {
-    if (description) |note| if (note.len > 0) {
+    if (description) |note| if (!isBlank(note)) {
         text.add(": ");
         addText(registry, note, .inside, text);
     };
@@ -363,6 +364,11 @@ fn addText(registry: Registry, raw: []const u8, place: Place, text: *Text) void 
 
 const WHITESPACE = " \t\n\x0b\x0c\r";
 
+/// Whether `addText` adds nothing for `raw`.
+fn isBlank(raw: []const u8) bool {
+    return std.mem.trim(u8, raw, WHITESPACE).len == 0;
+}
+
 /// The byte that would start a heading, list, quote, or other block.
 fn blockMark(bytes: []const u8) ?usize {
     if (bytes.len == 0) return null;
@@ -385,11 +391,18 @@ fn characterLength(bytes: []const u8) ?usize {
 
 fn isShown(character: []const u8) bool {
     const point = std.unicode.utf8Decode(character) catch return false;
+    if (isControl(point)) return false;
     return switch (point) {
-        0...0x1f, 0x7f...0x9f => false,
         // Line separators, marks of the direction, and the byte order mark.
         0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069, 0xfeff => false,
         else => true,
+    };
+}
+
+fn isControl(point: u21) bool {
+    return switch (point) {
+        0...0x1f, 0x7f...0x9f => true,
+        else => false,
     };
 }
 
@@ -1295,6 +1308,27 @@ test "projection: leaves out what a program does not have" {
     , try write(tools, .{ .format = .llms_txt }, &out));
 }
 
+test "projection: a blank description is like none" {
+    var blank_out: [DEFAULT_MAX_BYTES]u8 = undefined;
+    var none_out: [DEFAULT_MAX_BYTES]u8 = undefined;
+    const codes = [_]registries.ExitCode{ .{ .code = 0, .description = "" }, .{ .code = 2, .description = "" } };
+    var none: Registry = .{ .name = "demo", .description = "", .commands = &.{}, .tools = &.{}, .exit_codes = &codes, .error_codes = &.{} };
+    for ([_][]const u8{ " ", WHITESPACE }) |description| {
+        var blank = none;
+        blank.description = description;
+        blank.exit_codes = &.{ .{ .code = 0, .description = description }, .{ .code = 2, .description = description } };
+        for ([_]Format{ .agents_md, .llms_txt }) |format| {
+            const options: Options = .{ .format = format };
+            const text = try write(blank, options, &blank_out);
+            try testing.expectEqualStrings(try write(none, options, &none_out), text);
+            try assertInvariants(blank, options, text);
+        }
+    }
+    none.description = " ";
+    none.exit_codes = &.{};
+    try testing.expectEqualStrings("# demo\n", try write(none, .{}, &none_out));
+}
+
 test "projection: allows exactly max_bytes" {
     var out: [DEFAULT_MAX_BYTES]u8 = undefined;
     for ([_]Format{ .agents_md, .llms_txt }) |format| {
@@ -1443,7 +1477,7 @@ test "projection: assertInvariants finds each broken promise" {
     try assertInvariants(minimal, .{}, "# demo\n");
     try testing.expectError(error.OverBudget, assertInvariants(minimal, .{ .max_bytes = 6 }, "# demo\n"));
     try testing.expectError(error.WrongSize, assertInvariants(minimal, .{}, "# demo"));
-    for ([_][]const u8{ "# dem\xff\n", "# dem\r\n", "# demo.", "# dem\n\n" }) |text| {
+    for ([_][]const u8{ "# dem\xff\n", "# dem\r\n", "# demo.", "# dem\n\n", "# de\u{85}\n", "# de\u{9f}\n" }) |text| {
         try testing.expectError(error.InvalidText, assertInvariants(minimal, .{}, text));
     }
     try testing.expectError(error.BrokenReference, assertInvariants(minimal, .{}, "a --bc\n"));
