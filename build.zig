@@ -103,6 +103,38 @@ pub fn build(b: *std.Build) void {
     const hostile = consumerBuild(b, "examples/hostile_consumer");
     b.step("hostile-consumer", "Build and run a package that treats punch badly, and look for allocators").dependOn(hostile);
     audit_step.dependOn(hostile);
+
+    // `audit` runs this one too, as a part of the unit tests in both modes.
+    const chaos = b.addTest(.{ .name = "chaos", .root_module = punch, .filters = &.{"chaos: "} });
+    b.step("chaos", "Run only the tests that change registries and texts at random").dependOn(&b.addRunArtifact(chaos).step);
+
+    const auditor = b.addExecutable(.{ .name = "audit", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/audit.zig"),
+        .target = b.graph.host,
+    }) });
+    const auditor_tests = b.addRunArtifact(b.addTest(.{ .name = "audit-tool", .root_module = auditor.root_module }));
+    test_step.dependOn(&auditor_tests.step);
+    audit_step.dependOn(&auditor_tests.step);
+    const boundaries_step = b.step("audit-boundaries", "Check that the files of an open source project are there, and no private ones");
+    boundaries_step.dependOn(&runAuditor(b, auditor, "boundaries").step);
+    // It reads the caches too, so in `audit` it waits until nothing writes them.
+    const last = runAuditor(b, auditor, "boundaries");
+    for (audit_step.dependencies.items) |step| last.step.dependOn(step);
+    audit_step.dependOn(&last.step);
+
+    const map = runAuditor(b, auditor, "map");
+    b.step("audit-map", "Print the modules, build steps, and entrypoints").dependOn(&map.step);
+    // Last, so that no step is missing.
+    for (b.top_level_steps.values()) |top_level| map.addArgs(&.{ top_level.step.name, top_level.description });
+}
+
+/// `tools/audit.zig` reads the repository, so it always runs.
+fn runAuditor(b: *std.Build, auditor: *std.Build.Step.Compile, command: []const u8) *std.Build.Step.Run {
+    const run = b.addRunArtifact(auditor);
+    run.addArg(command);
+    run.addDirectoryArg(b.path("."));
+    run.has_side_effects = true;
+    return run;
 }
 
 /// Checks a README of `len` bytes that cites a missing flag at its end, beside

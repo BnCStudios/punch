@@ -125,10 +125,16 @@ pub fn nameOf(comptime name: []const u8, comptime style: Style) []const u8 {
 fn requireName(comptime name: []const u8) void {
     if (name.len == 0) @compileError("field names must not be empty");
     if (name.len > MAX_NAME_BYTES) @compileError("field name exceeds MAX_NAME_BYTES: " ++ name);
+    if (!isName(name)) @compileError("field name has an unsupported character: " ++ name);
+}
+
+/// Whether a field may have this full name, such as `listen.port`.
+pub fn isName(name: []const u8) bool {
     for (name) |byte| switch (byte) {
-        '=', '"', '\\', ' ' => @compileError("field name has an unsupported character: " ++ name),
-        else => if (!std.ascii.isPrint(byte)) @compileError("field name has an unsupported character: " ++ name),
+        '=', '"', '\\', ' ' => return false,
+        else => if (!std.ascii.isPrint(byte)) return false,
     };
+    return name.len > 0 and name.len <= MAX_NAME_BYTES;
 }
 
 pub fn Payload(comptime Field: type) type {

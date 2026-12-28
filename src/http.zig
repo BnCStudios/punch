@@ -1,27 +1,15 @@
-//! HTTP routes described once and shared by servers and clients.
+//! HTTP routes described once and shared by servers and clients. This module
+//! describes requests and does not open connections.
 //!
-//! A route binds a method, a path template, and the types of its path
-//! parameters, query, and bodies:
+//! A `Route` binds a method, a path template, and the types of its path
+//! parameters, query, and bodies, see `Definition`. Path parameters may be
+//! integers, exhaustive enums, or `[]const u8`.
 //!
-//!     const GetUser = Route(.{
-//!         .method = .GET,
-//!         .path = "/users/:id",
-//!         .Params = struct { id: u64 },
-//!         .Query = struct { fields: []const []const u8 = &.{} },
-//!         .Response = User,
-//!     });
-//!
-//! Each `:name` segment must have a field of the same name in `Params`, and
-//! each field a segment. Parameters may be integers, exhaustive enums, or
-//! `[]const u8`. A body type of `void` means that the body is empty.
-//!
-//! In a query and in a form, a slice is a name that is repeated. Unknown names
-//! are errors, and so are missing and repeated ones, except that an absent
-//! slice is empty. A nested struct has names like `outer.inner` in a query and
-//! is a JSON part in a form. Other types, such as slices of structs, have JSON
-//! values. `QueryOptions` relaxes some of this for queries.
-//!
-//! This module describes requests and does not open connections.
+//! In a query and in a form, a slice is a name that is repeated. Unknown, missing,
+//! and repeated names are errors, except that an absent slice is empty. A nested
+//! struct has names like `outer.inner` in a query and is a JSON part in a form.
+//! Other types, such as slices of structs, have JSON values. `QueryOptions`
+//! relaxes some of this for queries.
 
 const std = @import("std");
 const fields = @import("fields.zig");
@@ -64,6 +52,18 @@ pub const Method = enum {
     }
 };
 
+/// What `Route` binds together:
+///
+///     const GetUser = Route(.{
+///         .method = .GET,
+///         .path = "/users/:id",
+///         .Params = struct { id: u64 },
+///         .Query = struct { fields: []const []const u8 = &.{} },
+///         .Response = User,
+///     });
+///
+/// Each `:name` segment must have a field of the same name in `Params`, and
+/// each field a segment. A body type of `void` means that the body is empty.
 pub const Definition = struct {
     method: Method,
     path: []const u8,

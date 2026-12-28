@@ -1,20 +1,14 @@
 //! Typed command line flags and subcommands derived from a type.
 //!
-//! A field `max_jobs: u16` of a struct becomes `--max-jobs`. Values are given
-//! as `--max-jobs 4` or `--max-jobs=4`. A `bool` field is a switch: `--verbose`,
-//! `--verbose=true` or `--verbose=false`. A separate value that starts with
-//! `--` must use the `=` form.
-//!
-//! A slice collects the values of a flag that is repeated. The fields of a
-//! nested struct are flags like `--server.port`. Values of other types, such as
-//! slices of structs, are given as JSON.
+//! A field `max_jobs: u16` of a struct becomes `--max-jobs`, and a `bool` field
+//! is a switch. A slice collects the values of a flag that is repeated. The
+//! fields of a nested struct are flags like `--server.port`. Values of other
+//! types, such as slices of structs, are given as JSON.
 //!
 //! A tagged union is a choice of subcommands. Each payload is the struct of
 //! flags of that command, `void`, or another union.
 //!
-//! A flag may be left out when its field has a default, is optional (null), a
-//! slice (empty), or a plain `bool` (false). Parsed strings are slices of the
-//! arguments. Usage texts include `pub const descriptions`, see `docs.zig`.
+//! Usage texts include `pub const descriptions`, see `docs.zig`.
 
 const std = @import("std");
 const docs = @import("docs.zig");
@@ -90,6 +84,14 @@ pub fn start(comptime T: type, program: []const u8, args: []const [:0]const u8, 
 
 /// Parses `args`, which must not include the program name. A type with slices
 /// needs `parseInto`.
+///
+/// Values are given as `--max-jobs 4` or `--max-jobs=4`, and those of a switch
+/// as `--verbose`, `--verbose=true`, or `--verbose=false`. A separate value that
+/// starts with `--` must use the `=` form.
+///
+/// A flag may be left out when its field has a default, is optional (null), a
+/// slice (empty), or a plain `bool` (false). Parsed strings are slices of the
+/// arguments.
 pub fn parse(comptime T: type, args: []const []const u8) ParseError!T {
     comptime if (needsStorage(T)) @compileError("a flag needs a buffer, use parseInto: " ++ @typeName(T));
     return parseInto(T, args, &.{});
