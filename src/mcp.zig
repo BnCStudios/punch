@@ -259,7 +259,8 @@ fn nameList(comptime names: []const [:0]const u8) []const u8 {
     return text ++ "]";
 }
 
-fn requireToolName(comptime name: []const u8) void {
+/// Rejects a name that `toolList` does not take.
+pub fn requireToolName(comptime name: []const u8) void {
     if (name.len == 0 or name.len > 128) @compileError("tool name must have 1 to 128 characters: " ++ name);
     for (name) |byte| switch (byte) {
         'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.' => {},

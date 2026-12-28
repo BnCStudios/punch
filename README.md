@@ -1,8 +1,8 @@
 # punch
 
-Command line flags, JSON, HTTP routes, and MCP tool schemas for Zig, derived at
-compile time from plain types. One type is the parser, the encoder, the usage
-text, and the schema.
+Command line flags, JSON, HTTP routes, MCP tool schemas, and a manifest for
+agents, derived at compile time from plain Zig types. One type is the parser, the
+encoder, the usage text, and the schema.
 
 - No allocation and no I/O: results go into buffers that you pass in.
 - No dependencies and no operating system: all of it compiles for
@@ -44,6 +44,7 @@ const Command = union(enum) {
     version,
 
     pub const descriptions = punch.docs(@embedFile("quickstart.zig"), "Command");
+    pub const capabilities = .{ .serve = .{ .network, .read_only }, .version = .{.read_only} };
 };
 
 test "cli" {
@@ -168,6 +169,7 @@ const Operation = union(enum) {
     undo,
 
     pub const descriptions = punch.docs(@embedFile("quickstart.zig"), "Operation");
+    pub const capabilities = .{ .rename = .{.mutating}, .undo = .{.mutating} };
 };
 
 const Edit = struct { ops: []const Operation };
@@ -190,12 +192,72 @@ test "mcp" {
 }
 ```
 
+## Agent manifest
+
+`demo --agent-manifest` prints what the program offers, so that an agent does not
+have to guess it from usage texts, and a policy can tell which commands are safe.
+
+```zig
+const program: punch.registry.Program = .{
+    .name = "demo",
+    .description = "Serve and change files",
+    .Command = Command,
+    .tools = &tools,
+    .exit_codes = &.{.{ .code = 1, .description = "The port is in use" }},
+    .error_codes = &.{.{ .name = "AddressInUse", .exit_code = 1 }},
+};
+
+test "manifest" {
+    // Same as `punch.cli.start`, but also answers `demo --agent-manifest`.
+    const exit = punch.manifest.start(program, &.{"--agent-manifest"}, &.{}).exit;
+    try testing.expectEqual(0, exit.code);
+    try testing.expectEqualStrings(comptime punch.manifest.json(program), exit.text);
+
+    // The same facts as data.
+    const registry = comptime punch.registry.of(program);
+    try testing.expectEqualStrings("demo.serve", registry.commands[0].name);
+    try testing.expectEqual(.network, registry.commands[0].capabilities.?[0]);
+    // The tool covers its operations.
+    try testing.expectEqual(.mutating, registry.tools[0].capabilities.?[0]);
+}
+```
+
+The text is one line of JSON with a line feed at the end. It is the same for
+every target and optimize mode. Keys and lists are sorted, and a value that is
+missing is `null`, not left out:
+
+| Key | Value |
+| :--- | :--- |
+| `schema_version` | `1`, and higher after an incompatible change |
+| `name`, `description` | of the program |
+| `commands` | `name` (`demo.serve`), `path` (`serve`), `description`, `capabilities`, `flags` |
+| `commands[].flags` | `name` (`--root`), `type`, `default`, `required`, `repeatable`, `description` |
+| `tools` | `name`, `description`, `capabilities`, `operations` |
+| `tools[].operations` | `name`, `description`, `capabilities` |
+| `exit_codes` | `code`, `description` |
+| `error_codes` | `name`, `exit_code` |
+
+- `type` is `string`, `bool`, `json`, an enum as `a|b`, or a number type as `u16`,
+  and `default` is a text as in the usage. A flag of an optional struct is not
+  `required`, although it may be once another flag of that struct is given.
+- Capabilities are `read_only` or `mutating`, and also `network`. `null` means that
+  the program does not declare them. Treat that as not safe. They are what the
+  program says about itself, and punch does not enforce them.
+- A tool without its own `pub const capabilities = .{.read_only};` in its input
+  gets the ones that cover its operations. Declaring less than that, or a wrong
+  name or tag, is a compile error.
+- Names have only ASCII letters, digits, `_`, and `-` between single dots, so a
+  policy can match `demo.serve` or `demo.remote.*`.
+- `comptime { punch.manifest.assertDocumented(program); }` turns missing
+  descriptions and capabilities into one compile error that lists all of them.
+
 ## Development
 
 - `zig build test` - all tests, the quickstart, and the check below
 - `zig build check-wasm` - compile every module for `wasm32-freestanding`
 - `zig build audit` - the tests in Debug and ReleaseSafe, the freestanding checks,
-  and [a package that depends on punch](examples/consumer_smoke/src/main.zig)
+  [a program that must not compile](examples/undocumented.zig), and
+  [a package that depends on punch](examples/consumer_smoke/src/main.zig)
 - `git config core.hooksPath .githooks` - check commits, and run the audit
   before a push
 

@@ -14,7 +14,9 @@ test "every public declaration compiles without an operating system" {
     std.testing.refAllDecls(punch.http.Method);
     std.testing.refAllDecls(punch.http.Part);
     std.testing.refAllDecls(punch.json);
+    std.testing.refAllDecls(punch.manifest);
     std.testing.refAllDecls(punch.mcp);
+    std.testing.refAllDecls(punch.registry);
 }
 
 // `refAllDecls` does not instantiate generic functions. This file does.

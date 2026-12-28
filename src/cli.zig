@@ -194,12 +194,13 @@ fn needsStorage(comptime T: type) bool {
     return false;
 }
 
-/// A command without a payload takes no flags.
-fn FlagsOf(comptime Payload: type) type {
+/// The struct of flags of a command. One without a payload takes no flags.
+pub fn FlagsOf(comptime Payload: type) type {
     return if (Payload == void) struct {} else Payload;
 }
 
-fn commandsOf(comptime T: type) std.lang.Type.Union {
+/// The members of a union of subcommands, whose limits it checks.
+pub fn commandsOf(comptime T: type) std.lang.Type.Union {
     const info = @typeInfo(T).@"union";
     if (info.tag_type == null) @compileError("commands must be a tagged union: " ++ @typeName(T));
     if (info.field_names.len > MAX_COMMANDS) @compileError("more than MAX_COMMANDS commands: " ++ @typeName(T));
@@ -296,17 +297,15 @@ fn commandList(comptime T: type) []const u8 {
 fn writeFlag(comptime leaf: fields.Leaf, writer: *Writer) Writer.Error!void {
     const Value = fields.Payload(leaf.Field);
     const is_list = comptime fields.isList(Value);
-    const default: ?Value = comptime if (leaf.attrs.defaultValue(leaf.Field)) |value| value else null;
-    try writer.writeAll("  --" ++ leaf.name ++ comptime label(if (is_list) @typeInfo(Value).pointer.child else Value, is_list));
+    try writer.writeAll("  --" ++ leaf.name ++ comptime label(Value));
 
-    const shown = comptime if (default) |value| !is_list or value.len > 0 else false;
-    if (shown) {
+    if (comptime shownDefault(leaf)) |value| {
         try writer.writeAll(if (is_list) " (repeatable, default: " else " (default: ");
-        try writeDefault(Value, default.?, writer);
+        try writeDefault(Value, value, writer);
         try writer.writeByte(')');
     } else if (is_list) {
         try writer.writeAll(" (repeatable)");
-    } else if (comptime leaf.attrs.default_value_ptr != null or fields.isOptional(leaf.Field) or Value == bool) {
+    } else if (comptime !isRequired(leaf)) {
         try writer.writeAll(" (optional)");
     } else if (leaf.group) |group| {
         try writer.writeAll(" (required with --" ++ group ++ ".*)");
@@ -317,14 +316,49 @@ fn writeFlag(comptime leaf: fields.Leaf, writer: *Writer) Writer.Error!void {
     if (leaf.description) |text| try writer.writeAll("      " ++ text ++ "\n");
 }
 
-fn label(comptime Value: type, comptime is_list: bool) []const u8 {
-    if (Value == bool) return if (is_list) " <true|false>" else "";
-    if (Value == []const u8) return " <string>";
-    if (!fields.isScalar(Value)) return " <json>";
-    if (@typeInfo(Value) != .@"enum") return " <" ++ @typeName(Value) ++ ">";
-    var text: []const u8 = " <";
-    for (@typeInfo(Value).@"enum".field_names, 0..) |tag, i| text = text ++ (if (i == 0) "" else "|") ++ tag;
-    return text ++ ">";
+/// Whether the flag must be given, for one with a `group` only if any other
+/// flag of that group is.
+pub fn isRequired(comptime leaf: fields.Leaf) bool {
+    const Value = fields.Payload(leaf.Field);
+    return leaf.attrs.default_value_ptr == null and !fields.isOptional(leaf.Field) and Value != bool and !fields.isList(Value);
+}
+
+/// The default as the usage text shows it, or null when it shows none.
+pub fn defaultText(comptime leaf: fields.Leaf) ?[]const u8 {
+    comptime {
+        const value = shownDefault(leaf) orelse return null;
+        const Value = @TypeOf(value);
+        var counter: Writer.Discarding = .init(&.{});
+        writeDefault(Value, value, &counter.writer) catch unreachable;
+        var buffer: [counter.fullCount()]u8 = undefined;
+        var writer: Writer = .fixed(&buffer);
+        writeDefault(Value, value, &writer) catch unreachable;
+        const final = buffer;
+        return &final;
+    }
+}
+
+fn shownDefault(comptime leaf: fields.Leaf) ?fields.Payload(leaf.Field) {
+    const given = leaf.attrs.defaultValue(leaf.Field) orelse return null;
+    const default: ?fields.Payload(leaf.Field) = given;
+    const value = default orelse return null;
+    return if (fields.isList(@TypeOf(value)) and value.len == 0) null else value;
+}
+
+fn label(comptime Value: type) []const u8 {
+    return if (Value == bool) "" else " <" ++ (if (Value == []const bool) "true|false" else typeText(Value)) ++ ">";
+}
+
+/// The name of the type of a flag, or of one value of a repeatable flag:
+/// `string`, `bool`, `json`, an enum as `a|b`, or a number type as `u16`.
+pub fn typeText(comptime Value: type) []const u8 {
+    const Item = if (fields.isList(Value)) @typeInfo(Value).pointer.child else Value;
+    if (Item == []const u8) return "string";
+    if (!fields.isScalar(Item)) return "json";
+    if (@typeInfo(Item) != .@"enum") return @typeName(Item);
+    var text: []const u8 = "";
+    for (@typeInfo(Item).@"enum".field_names, 0..) |tag, i| text = text ++ (if (i == 0) "" else "|") ++ tag;
+    return text;
 }
 
 fn writeDefault(comptime Value: type, value: Value, writer: *Writer) Writer.Error!void {

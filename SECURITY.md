@@ -38,6 +38,12 @@ memory errors, panics, and wrong results on untrusted input in:
   (`src/storage.zig` and all of the above).
 - Schemas and descriptions derived at compile time, when they do not agree with
   what the parser accepts (`src/mcp.zig`, `src/docs.zig`).
+- Manifests that leave out a command, flag, tool, or operation, or that show
+  other capabilities than the program declares (`src/registry.zig`,
+  `src/manifest.zig`).
+
+Capabilities are what a program says about itself. Punch does not check or enforce
+them, so do not rely on the manifest of a program that you do not trust.
 
 Out of scope are the transport, the storage, and the authorization of the
 program that uses punch, and types or source text chosen by an attacker at

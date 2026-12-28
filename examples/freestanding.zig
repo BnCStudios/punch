@@ -1,6 +1,7 @@
 //! Uses every module without an operating system. Build it with
 //! `zig build check-wasm`.
 
+const std = @import("std");
 const punch = @import("punch");
 
 const Tag = struct { name: []const u8, weight: f32 = 1 };
@@ -32,7 +33,29 @@ const Batch = struct { ops: []const Operation };
 
 const tools = [_]punch.mcp.Tool{.{ .name = "items", .description = "Items", .Input = Batch }};
 
-const Command = union(enum) { put: struct { id: u32 = 1, tag: []const Tag }, clear };
+const Command = union(enum) {
+    put: struct { id: u32 = 1, tag: []const Tag },
+    clear,
+
+    pub const capabilities = .{ .put = .{.mutating}, .clear = .{.mutating} };
+};
+
+const program: punch.registry.Program = .{ .name = "items", .Command = Command, .tools = &tools };
+
+// The same text as on every other target.
+comptime {
+    @setEvalBranchQuota(10_000);
+    const start =
+        \\{"commands":[{"capabilities":["mutating"],"description":null,"flags":[],"name":"items.clear","path":"clear"},
+    ++
+        \\{"capabilities":["mutating"],"description":null,"flags":[
+    ++
+        \\{"default":"1","description":null,"name":"--id","repeatable":false,"required":false,"type":"u32"},
+    ++
+        \\{"default":null,"description":null,"name":"--tag","repeatable":true,"required":false,"type":"json"}],
+    ;
+    std.debug.assert(std.mem.startsWith(u8, punch.manifest.json(program), start));
+}
 
 var input: [4096]u8 = undefined;
 var output: [4096]u8 = undefined;
@@ -66,10 +89,16 @@ export fn form(len: usize) usize {
     return (Upload.encodeForm(value, "b", &output) catch return 0).len;
 }
 
-/// Runs a command with one argument, which must be zero-terminated.
+/// Runs a command with one argument, which must be zero-terminated. Without
+/// that argument, returns the size of the manifest.
 export fn command(len: usize) usize {
     if (len >= input.len or input[len] != 0) return 0;
-    return switch (punch.cli.start(Command, "items", &.{ "put", input[0..len :0] }, &storage)) {
+    const args = [_][:0]const u8{ "put", input[0..len :0] };
+    const outcome = if (len == 0)
+        punch.manifest.start(program, &.{punch.manifest.FLAG}, &storage)
+    else
+        punch.manifest.start(program, &args, &storage);
+    return switch (outcome) {
         .run => |chosen| chosen.put.tag.len,
         .exit => |exit| exit.text.len,
     };
