@@ -16,6 +16,7 @@ const Command = union(enum) {
     version,
 
     pub const descriptions = punch.docs(@embedFile("quickstart.zig"), "Command");
+    pub const capabilities = .{ .serve = .{ .network, .read_only }, .version = .{.read_only} };
 };
 
 test "cli" {
@@ -106,6 +107,7 @@ const Operation = union(enum) {
     undo,
 
     pub const descriptions = punch.docs(@embedFile("quickstart.zig"), "Operation");
+    pub const capabilities = .{ .rename = .{.mutating}, .undo = .{.mutating} };
 };
 
 const Edit = struct { ops: []const Operation };
@@ -125,4 +127,27 @@ test "mcp" {
         \\{"ops":[{"rename":{"from":"a","to":"b"}},{"undo":{}}]}
     , &buffer);
     try testing.expectEqualStrings("b", edit.ops[0].rename.to);
+}
+
+const program: punch.registry.Program = .{
+    .name = "demo",
+    .description = "Serve and change files",
+    .Command = Command,
+    .tools = &tools,
+    .exit_codes = &.{.{ .code = 1, .description = "The port is in use" }},
+    .error_codes = &.{.{ .name = "AddressInUse", .exit_code = 1 }},
+};
+
+test "manifest" {
+    // Same as `punch.cli.start`, but also answers `demo --agent-manifest`.
+    const exit = punch.manifest.start(program, &.{"--agent-manifest"}, &.{}).exit;
+    try testing.expectEqual(0, exit.code);
+    try testing.expectEqualStrings(comptime punch.manifest.json(program), exit.text);
+
+    // The same facts as data.
+    const registry = comptime punch.registry.of(program);
+    try testing.expectEqualStrings("demo.serve", registry.commands[0].name);
+    try testing.expectEqual(.network, registry.commands[0].capabilities.?[0]);
+    // The tool covers its operations.
+    try testing.expectEqual(.mutating, registry.tools[0].capabilities.?[0]);
 }

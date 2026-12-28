@@ -10,7 +10,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const test_step = b.step("test", "Run the tests and the quickstart, and check wasm32-freestanding");
+    const test_step = b.step("test", "Run the tests and the quickstart, and check what must and must not compile");
     addTests(b, test_step, punch, target, optimize);
 
     const freestanding = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
@@ -25,13 +25,35 @@ pub fn build(b: *std.Build) void {
     b.step("check-wasm", "Compile every module for wasm32-freestanding").dependOn(&wasm.step);
     test_step.dependOn(&wasm.step);
 
-    const audit_step = b.step("audit", "Run the tests in Debug and ReleaseSafe, the freestanding checks, and the consumer smoke test");
+    const audit_step = b.step("audit", "Run the tests in Debug and ReleaseSafe, the freestanding and compile error checks, and the consumer smoke test");
     for ([_]std.builtin.Optimize{ .debug, .safe }) |mode| {
         // The module of the chosen mode is shared with the `test` step.
         const module = if (mode == optimize) punch else punchModule(b, target, mode);
         addTests(b, audit_step, module, target, mode);
     }
     audit_step.dependOn(&wasm.step);
+
+    const undocumented = b.addObject(.{ .name = "undocumented", .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/undocumented.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "punch", .module = punch }},
+    }) });
+    // The whole message, so that no missing item is left out.
+    undocumented.expect_errors = .{ .exact = &.{
+        ":?:?: error: undocumented parts of demo:",
+        "program demo: description",
+        "command demo.serve: capabilities",
+        "flag demo.serve --root: description",
+        "command demo.stop: description",
+        "tool files: description",
+        "operation files write: description",
+        "operation files write: capabilities",
+        ":?:?: note: called at comptime here",
+    } };
+    b.step("check-undocumented", "Check that an undocumented program does not compile").dependOn(&undocumented.step);
+    test_step.dependOn(&undocumented.step);
+    audit_step.dependOn(&undocumented.step);
 
     const bare = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding, .abi = .none });
     const purity = b.addTest(.{
