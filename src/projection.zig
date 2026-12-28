@@ -20,6 +20,8 @@
 //! - Code that starts with `demo.` and has only letters, digits, `.`, `_`, and
 //!   `-` is the dotted name of a command, as in `demo.remote.add`, or of a tool.
 //!   Write a file name like that as `./demo.toml`.
+//! - A flag of a command must be a whole word, or have a `=` or `...` after it.
+//!   So `demo add --url-` and `demo add --2fa` are not flags of any command.
 //! - A `--flag` in the text, or at the start of code, is a flag of any command.
 //!   `--server.*` stands for every flag that starts so. Write `\--flag` in the
 //!   text for a flag of another program, or for a word after a dash.
@@ -77,12 +79,11 @@ pub const WriteError = error{
 pub fn write(registry: Registry, options: Options, out: []u8) WriteError![]const u8 {
     var text: Text = .{ .out = out };
     writeAll(registry, options.format, &text);
-    if (text.len > options.max_bytes) return error.OverBudget;
-    if (text.len > out.len) return error.NoSpaceLeft;
-    return out[0..text.len];
+    return text.finish(options.max_bytes);
 }
 
-/// The bytes that `write` needs, whatever `max_bytes` is.
+/// The bytes that `write` needs, whatever `max_bytes` is. The largest `usize`
+/// also stands for all that is larger.
 pub fn size(registry: Registry, format: Format) usize {
     var text: Text = .{ .out = &.{} };
     writeAll(registry, format, &text);
@@ -93,14 +94,28 @@ pub fn size(registry: Registry, format: Format) usize {
 const Text = struct {
     out: []u8,
     len: usize = 0,
+    /// More bytes than a `usize` can count, which are over any budget. `len`
+    /// is then the largest one.
+    is_uncountable: bool = false,
 
     fn add(text: *Text, bytes: []const u8) void {
+        if (text.is_uncountable) return;
         if (text.len < text.out.len) {
             const free = text.out[text.len..];
             const count = @min(free.len, bytes.len);
             @memcpy(free[0..count], bytes[0..count]);
         }
-        text.len += bytes.len;
+        text.len = std.math.add(usize, text.len, bytes.len) catch {
+            text.is_uncountable = true;
+            text.len = std.math.maxInt(usize);
+            return;
+        };
+    }
+
+    fn finish(text: Text, max_bytes: usize) WriteError![]const u8 {
+        if (text.is_uncountable or text.len > max_bytes) return error.OverBudget;
+        if (text.len > text.out.len) return error.NoSpaceLeft;
+        return text.out[0..text.len];
     }
 
     fn addCode(text: *Text, code: u8) void {
@@ -355,6 +370,8 @@ const WHITESPACE = " \t\n\x0b\x0c\r";
 fn blockMark(bytes: []const u8) ?usize {
     if (bytes.len == 0) return null;
     if (std.mem.findScalar(u8, "#>+-*=~", bytes[0]) != null) return 0;
+    // A line of nothing else is a break, but a name may start with one.
+    if (bytes[0] == '_' and std.mem.trimStart(u8, bytes, "_" ++ WHITESPACE).len == 0) return 0;
     var digits: usize = 0;
     while (digits < bytes.len and std.ascii.isDigit(bytes[digits])) digits += 1;
     if (digits == 0 or digits == bytes.len) return null;
@@ -374,7 +391,7 @@ fn isShown(character: []const u8) bool {
     return switch (point) {
         0...0x1f, 0x7f...0x9f => false,
         // Line separators, marks of the direction, and the byte order mark.
-        0x2028...0x202e, 0x2066...0x2069, 0xfeff => false,
+        0x061c, 0x200e, 0x200f, 0x2028...0x202e, 0x2066...0x2069, 0xfeff => false,
         else => true,
     };
 }
@@ -768,6 +785,8 @@ const Shell = struct {
     is_open: bool = false,
     /// The next word is a value.
     is_value: bool = false,
+    /// A `-h` was given, which no command has to follow.
+    has_help: bool = false,
     /// Where an `--agent-manifest` is, which must be the only argument.
     manifest: ?usize = null,
 
@@ -850,7 +869,10 @@ const Shell = struct {
         if (is_flag) return shell.readFlag(registry, text, start, start + word.len);
         if (shell.state == .lone_flags) return null;
         if (word.len > 1 and word[0] == '-' and std.ascii.isAlphabetic(word[1])) {
-            if (std.mem.eql(u8, word, "-h")) return null;
+            if (std.mem.eql(u8, word, "-h")) {
+                shell.has_help = true;
+                return null;
+            }
             return .{ .kind = .unknown_flag, .start = start, .end = start + word.len };
         }
         if (shell.state == .flags or shell.is_open) return null;
@@ -867,9 +889,18 @@ const Shell = struct {
 
     fn readFlag(shell: *Shell, registry: Registry, text: []const u8, start: usize, end: usize) ?Broken {
         const is_lone = shell.state == .lone_flags;
-        const is_first = shell.state == .command and shell.path.len == 0 and !shell.is_open;
+        const is_first = shell.state == .command and shell.path.len == 0 and !shell.is_open and !shell.has_help;
         if (!is_lone) shell.state = .flags;
-        const name = flagName(text[start + 2 .. end]) orelse return null;
+        const word = text[start + 2 .. end];
+        const found = flagName(word);
+        const rest = if (found) |name| word[name.text.len + @intFromBool(name.is_prefix) ..] else word;
+        // Alone, or as a line of dashes, this may be something else than a flag.
+        if (found == null and (is_lone or std.mem.trimStart(u8, word, "-").len == 0)) return null;
+        if (found == null or (!is_lone and !canFollowFlag(rest))) {
+            const name_len = std.mem.findScalar(u8, word, '=') orelse word.len;
+            return .{ .kind = .unknown_flag, .start = start, .end = start + 2 + name_len };
+        }
+        const name = found.?;
         const name_end = start + 2 + name.text.len;
         if (name.matches(HELP_FLAG)) return null;
         const is_manifest = name.matches(MANIFEST_FLAG);
@@ -890,12 +921,22 @@ const Shell = struct {
                 continue;
             }
             const is_switch = std.mem.eql(u8, flag.type, "bool") and !flag.repeatable;
-            shell.is_value = !is_switch and (name_end == end or text[name_end] != '=');
+            shell.is_value = !is_switch and !std.mem.startsWith(u8, rest, "=") and !std.mem.startsWith(u8, rest, "[=");
             return null;
         }
         return .{ .kind = kind, .start = start, .end = name_end };
     }
 };
+
+/// Whether `rest` may stand between the name of a flag and the end of a word: a
+/// value, as in `--a=1` and `--a[=1]`, a repetition, as in `--a...` and `[--a]...`,
+/// or the `|` of a table.
+fn canFollowFlag(rest: []const u8) bool {
+    const after = std.mem.trimStart(u8, rest, "])}");
+    if (after.len == 0) return true;
+    for ([_][]const u8{ "=", "[=", "\\|" }) |start| if (std.mem.startsWith(u8, after, start)) return true;
+    return std.mem.eql(u8, after, "...") or std.mem.eql(u8, after, "\u{2026}");
+}
 
 /// The end of `<name>`, which is not a file to read from.
 fn placeholderEnd(text: []const u8, at: usize) ?usize {
@@ -1250,6 +1291,22 @@ test "projection: allows exactly max_bytes" {
     }
 }
 
+test "projection: more bytes than a usize can count are over any budget" {
+    const max = std.math.maxInt(usize);
+    var out: [4]u8 = @splat('.');
+    var text: Text = .{ .out = &out, .len = max - 2 };
+    text.add("ab");
+    try testing.expectEqual(max, text.len);
+    try testing.expectError(error.NoSpaceLeft, text.finish(max));
+    text.add("c");
+    try testing.expectError(error.OverBudget, text.finish(max));
+    // The count does not start again, which would write over the text.
+    text.add("defg");
+    try testing.expectEqual(max, text.len);
+    try testing.expectError(error.OverBudget, text.finish(max));
+    try testing.expectEqualStrings("....", &out);
+}
+
 test "projection: escapes text that would be structure" {
     const Case = struct { raw: []const u8, inside: []const u8, line_start: ?[]const u8 = null };
     const cases = [_]Case{
@@ -1271,6 +1328,10 @@ test "projection: escapes text that would be structure" {
         .{ .raw = " \n> a", .inside = "> a", .line_start = "\\> a" },
         .{ .raw = "- a", .inside = "- a", .line_start = "\\- a" },
         .{ .raw = "---", .inside = "---", .line_start = "\\---" },
+        .{ .raw = "___", .inside = "___", .line_start = "\\___" },
+        .{ .raw = " _ _\n_ ", .inside = "_ _ _", .line_start = "\\_ _ _" },
+        .{ .raw = "_name_ of __it__", .inside = "_name_ of __it__" },
+        .{ .raw = "a\u{61C}b\u{200E}c\u{200F}d", .inside = "a\u{FFFD}b\u{FFFD}c\u{FFFD}d" },
         .{ .raw = "~~~", .inside = "~~~", .line_start = "\\~~~" },
         .{ .raw = "12. a", .inside = "12. a", .line_start = "12\\. a" },
         .{ .raw = "12 a.", .inside = "12 a." },
@@ -1315,7 +1376,8 @@ const hostile_texts = [_][]const u8{
     "`demo no`", "    --nope", "demo.no",  "demo",        "a.b",          "[a]: --b",        "~~~\n--x",
     "x --a/--b", "\\--nope",   "$",        "-",           "--",           "a-",              "a_",
     "...",       "<a>",        "[--nope]", "a  b",        "demo\\\n--no", "\u{2028}--nope*", "--listen.*",
-    "1. --x",    "\t--x",      "'",        "\" --x \" `", "--x=<!-- -->", "help",
+    "1. --x",    "\t--x",      "'",        "\" --x \" `", "--x=<!-- -->", "help",            "___",
+    "_ _ _",     "\u{61C}a",
 };
 
 test "projection: keeps its structure with any text" {
@@ -1403,6 +1465,11 @@ test "projection: accepts references that exist" {
         "`demo.run()` `./demo.toml` `demo.` `demos nope` `demo-x nope` `demo: unknown command: nope`",
         "`demo <command> --root` `demo [options]` `demo ... --url` `demo remote * --url` `demo serve [--root <dir>]`",
         "`demo remote <name> <other> --url`",
+        "`demo serve --root... [--root <dir>]... [--root]... --root\u{2026} --level[=debug] --listen.*=1`",
+        "| `demo remote add --force\\|--url` |",
+        "```\ndemo ---> serve\ndemo serve ----- x\n```\n",
+        "`--2fa` `--url-` --2fa",
+        "`demo -h` `demo -h | demo --agent-manifest` `demo serve --root -h`",
         "`demo serve -- --nope`",
         "`demo serve | grep --nope` `demo serve > nope 2>nope` `demo serve 2>&1 # --nope`",
         "| a | `demo serve \\| grep --nope` |",
@@ -1478,6 +1545,19 @@ test "projection: finds references that do not exist" {
         .{ .unknown_flag, "`demo serve [--nope]`", "--nope", 1, 14 },
         .{ .unknown_flag, "`demo serve -v`", "-v", 1, 13 },
         .{ .unknown_flag, "`demo <command> --nope`", "--nope", 1, 17 },
+        .{ .unknown_flag, "`demo serve --root[=a] --nope`", "--nope", 1, 24 },
+        .{ .unknown_command, "`demo serve -h nope`", "demo serve -h nope", 1, 2 },
+        .{ .unknown_flag, "`demo serve --root-`", "--root-", 1, 13 },
+        .{ .unknown_flag, "`demo serve --root-=a`", "--root-", 1, 13 },
+        .{ .unknown_flag, "`demo serve --2fa`", "--2fa", 1, 13 },
+        .{ .unknown_flag, "`demo serve --root --2fa=1`", "--2fa", 1, 20 },
+        .{ .unknown_flag, "`demo serve [--_root]`", "--_root", 1, 14 },
+        .{ .unknown_flag, "`demo serve --root.`", "--root.", 1, 13 },
+        .{ .unknown_flag, "`demo serve --root,--level=info`", "--root,--level", 1, 13 },
+        .{ .unknown_flag, "`demo serve --root\u{e9}`", "--root\u{e9}", 1, 13 },
+        .{ .unknown_flag, "`demo serve --help-`", "--help-", 1, 13 },
+        .{ .unknown_flag, "`demo --agent-manifest-`", "--agent-manifest-", 1, 7 },
+        .{ .unknown_flag, "```\ndemo.serve --root-\n```", "--root-", 2, 12 },
         .{ .unknown_flag, "`demo --nope`", "--nope", 1, 7 },
         .{ .unknown_flag, "`--nope`", "--nope", 1, 2 },
         .{ .unknown_flag, "`--url a --nope`", "--nope", 1, 10 },
@@ -1500,6 +1580,8 @@ test "projection: finds references that do not exist" {
         .{ .flag_of_another_command, "`demo <command> --agent-manifest`", "--agent-manifest", 1, 17 },
         .{ .flag_of_another_command, "`demo --help --agent-manifest`", "--agent-manifest", 1, 14 },
         .{ .flag_of_another_command, "`demo --agent-manifest --help`", "--agent-manifest", 1, 7 },
+        .{ .flag_of_another_command, "`demo -h --agent-manifest`", "--agent-manifest", 1, 10 },
+        .{ .flag_of_another_command, "`demo --agent-manifest -h`", "--agent-manifest", 1, 7 },
         .{ .flag_of_another_command, "`demo --agent-manifest serve`", "--agent-manifest", 1, 7 },
         .{ .flag_of_another_command, "`demo --agent-manifest=a`", "--agent-manifest", 1, 7 },
     }) |case| {

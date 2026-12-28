@@ -55,6 +55,8 @@ comptime {
     punch.manifest.assertDocumented(program);
 }
 
+const README_TOO_LONG = std.fmt.comptimePrint("README.md: more than {d} bytes\n", .{projection.DEFAULT_MAX_BYTES});
+
 const File = struct { name: []const u8, options: projection.Options };
 
 const files = [_]File{
@@ -108,6 +110,11 @@ fn checkFiles(io: std.Io, dir: std.Io.Dir) !u8 {
     }
     // This one is written by hand, so only its commands and flags are checked.
     const readme = try dir.readFile(io, "README.md", &buffer);
+    if (readme.len == buffer.len) {
+        // The rest was not read, so it could cite anything.
+        try std.Io.File.stderr().writeStreamingAll(io, README_TOO_LONG);
+        return 1;
+    }
     const exit = projection.gateReferences(registry, "README.md", readme, &out);
     try std.Io.File.stderr().writeStreamingAll(io, exit.text);
     return @max(code, exit.code);

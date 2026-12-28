@@ -16,7 +16,10 @@
 //! The operations of a tool are the members of every tagged union that is the
 //! type of a field of its input, directly or in optionals, slices, and arrays.
 //! A tool without a tuple of its own gets the capabilities that cover all of
-//! its operations, or null when one of them does not declare any.
+//! its operations, or null when one of them does not declare any. A union
+//! further inside of the input has no operations in the registry, so it makes
+//! that null too. A tuple of the tool then has to speak for that union, but for
+//! an undeclared operation only `.{ .mutating, .network }` is accepted.
 //!
 //! Capabilities are what the program says about itself. Nothing here can check
 //! or enforce them.
@@ -128,8 +131,6 @@ const Found = struct {
     /// What the compile error says.
     mistake: []const u8 = "",
     commands: []const Command = &.{},
-    /// The types whose `capabilities` count.
-    read: []const type = &.{},
 };
 
 fn fail(comptime found: *Found, comptime mistake: []const u8) Error {
@@ -151,14 +152,13 @@ fn derive(comptime program: Program, comptime found: *Found) Error!Registry {
                 .capabilities = try ownTags(T, found),
                 .flags = flagsOf(T),
             }};
+            try requireRead(typesIn(T), &.{T}, found);
         }
     }
 
     if (program.tools.len > mcp.MAX_TOOLS) return fail(found, "more than MAX_TOOLS tools");
     var tools: []const Tool = &.{};
     for (program.tools) |tool| tools = tools ++ .{try toolOf(tool, found)};
-
-    try requireAllRead(program, found);
 
     const Name = struct { name: []const u8 };
     var names: []const Name = &.{};
@@ -228,6 +228,7 @@ fn addCommands(
             .capabilities = capabilities,
             .flags = flagsOf(cli.FlagsOf(Payload)),
         }};
+        try requireRead(typesIn(Payload), &.{}, found);
     }
 }
 
@@ -280,12 +281,15 @@ fn toolOf(comptime tool: mcp.Tool, comptime found: *Found) Error!Tool {
         return fail(found, "two operations of the tool " ++ tool.name ++ " have the same name: " ++ twice.name);
     }
 
-    var is_declared = operations.len > 0;
+    const types = typesIn(Input);
+    try requireRead(types, unions ++ .{Input}, found);
+
+    var has_undeclared = false;
     var mutating = false;
     var network = false;
     for (operations) |operation| {
         const capabilities = operation.capabilities orelse {
-            is_declared = false;
+            has_undeclared = true;
             continue;
         };
         if (has(capabilities, .mutating)) mutating = true;
@@ -295,11 +299,15 @@ fn toolOf(comptime tool: mcp.Tool, comptime found: *Found) Error!Tool {
         if ((mutating and !has(capabilities, .mutating)) or (network and !has(capabilities, .network))) {
             return fail(found, "the capabilities of the tool " ++ tool.name ++ " do not cover its operations");
         }
+        if (has_undeclared and !(has(capabilities, .mutating) and has(capabilities, .network))) {
+            return fail(found, "the tool " ++ tool.name ++ " has undeclared operations, which only mutating and network cover");
+        }
     }
+    const is_derived = operations.len > 0 and !has_undeclared and !hasOtherUnion(types, unions);
     return .{
         .name = tool.name,
         .description = tool.description,
-        .capabilities = own orelse if (is_declared) ordered(mutating, network) else null,
+        .capabilities = own orelse if (is_derived) ordered(mutating, network) else null,
         .operations = sorted(operations, "name"),
     };
 }
@@ -327,7 +335,6 @@ fn has(capabilities: []const Capability, wanted: Capability) bool {
 
 /// The tuple of a struct that has just one.
 fn ownTags(comptime T: type, comptime found: *Found) Error!?[]const Capability {
-    found.read = found.read ++ .{T};
     if (!isContainer(T) or !@hasDecl(T, "capabilities")) return null;
     return try tagsOf(T.capabilities, @typeName(T), found);
 }
@@ -340,7 +347,6 @@ fn memberTags(comptime T: type, comptime member: []const u8, comptime found: *Fo
 
 /// Checks the names in the `capabilities` of a union.
 fn requireMembers(comptime T: type, comptime names: []const [:0]const u8, comptime found: *Found) Error!void {
-    found.read = found.read ++ .{T};
     if (!@hasDecl(T, "capabilities")) return;
     const info = @typeInfo(@TypeOf(T.capabilities));
     if (info != .@"struct" or (info.@"struct".is_tuple and info.@"struct".field_names.len > 0)) {
@@ -376,26 +382,39 @@ fn tagsOf(comptime tags: anytype, comptime owner: []const u8, comptime found: *F
     return ordered(has(given, .mutating), has(given, .network));
 }
 
-/// Looks for `capabilities` in all types of the program, because one that is
-/// not read must not go unnoticed.
-fn requireAllRead(comptime program: Program, comptime found: *Found) Error!void {
-    var types: []const type = if (program.Command) |T| &.{T} else &.{};
-    for (program.tools) |tool| types = types ++ .{tool.Input};
-    var next: usize = 0;
-    while (next < types.len) : (next += 1) {
-        const T = types[next];
-        if (isContainer(T) and @hasDecl(T, "capabilities") and !contains(found.read, T)) {
+/// Rejects `capabilities` in `types` that are not in `read`, because they must
+/// not go unnoticed. `types` belong to one command or tool, as what another one
+/// reads does not count here.
+fn requireRead(comptime types: []const type, comptime read: []const type, comptime found: *Found) Error!void {
+    for (types) |T| {
+        if (isContainer(T) and @hasDecl(T, "capabilities") and !contains(read, T)) {
             return fail(found, "capabilities are not read here: " ++ @typeName(T));
         }
-        const inner: []const type = switch (@typeInfo(T)) {
+    }
+}
+
+/// Whether there is a union besides `unions`, whose members are not known as
+/// operations.
+fn hasOtherUnion(comptime types: []const type, comptime unions: []const type) bool {
+    for (types) |T| if (@typeInfo(T) == .@"union" and !contains(unions, T)) return true;
+    return false;
+}
+
+/// `Root` and all types inside of it.
+fn typesIn(comptime Root: type) []const type {
+    var types: []const type = &.{Root};
+    var next: usize = 0;
+    while (next < types.len) : (next += 1) {
+        const inner: []const type = switch (@typeInfo(types[next])) {
             .@"struct" => |info| info.field_types,
             .@"union" => |info| info.field_types,
-            else => &.{Innermost(T)},
+            else => &.{Innermost(types[next])},
         };
         for (inner) |Inner| {
             if (!contains(types, Inner)) types = types ++ .{Inner};
         }
     }
+    return types;
 }
 
 fn isContainer(comptime T: type) bool {
@@ -579,6 +598,10 @@ const Writes = union(enum) {
     pub const capabilities = .{ .write = .{.mutating}, .look = .{.read_only} };
 };
 const Unknown = union(enum) { other };
+const Holds = union(enum) {
+    hold: struct { other: Unknown },
+    pub const capabilities = .{ .hold = .{.read_only} };
+};
 
 test "registry: a tool covers its operations" {
     const Case = struct { Input: type, expected: ?[]const Capability, operations: usize };
@@ -590,8 +613,17 @@ test "registry: a tool covers its operations" {
         .{ .Input = struct { ops: ?[]const ?Writes, more: [2]Fetches }, .expected = &.{ .mutating, .network }, .operations = 3 },
         .{ .Input = struct { ops: []const Writes, undo: ?Writes }, .expected = &.{.mutating}, .operations = 2 },
         .{ .Input = struct { op: Reads, other: Unknown }, .expected = null, .operations = 2 },
-        // Only the types of fields count, not what is inside of them.
-        .{ .Input = struct { op: Reads, inner: struct { other: Unknown } }, .expected = &.{.read_only}, .operations = 1 },
+        // A union further inside is not an operation, but it is not harmless.
+        .{ .Input = struct { op: Reads, inner: struct { other: Unknown } }, .expected = null, .operations = 1 },
+        .{ .Input = struct { op: Reads, inner: ?[]const struct { deep: [1]struct { other: ?Unknown } } }, .expected = null, .operations = 1 },
+        .{ .Input = struct { op: Holds }, .expected = null, .operations = 1 },
+        .{ .Input = struct { inner: struct { other: Unknown } }, .expected = null, .operations = 0 },
+        .{ .Input = struct { op: Reads, inner: struct { kind: enum { a, b } } }, .expected = &.{.read_only}, .operations = 1 },
+        .{ .Input = struct {
+            op: Reads,
+            inner: struct { other: Unknown },
+            pub const capabilities = .{.read_only};
+        }, .expected = &.{.read_only}, .operations = 1 },
         .{ .Input = struct {
             pub const capabilities = .{ .network, .mutating };
         }, .expected = &.{ .mutating, .network }, .operations = 0 },
@@ -601,8 +633,8 @@ test "registry: a tool covers its operations" {
         }, .expected = &.{.mutating}, .operations = 1 },
         .{ .Input = struct {
             op: Unknown,
-            pub const capabilities = .{.read_only};
-        }, .expected = &.{.read_only}, .operations = 1 },
+            pub const capabilities = .{ .mutating, .network };
+        }, .expected = &.{ .mutating, .network }, .operations = 1 },
     }) |case| {
         const tool = comptime of(withInput(case.Input)).tools[0];
         try testing.expectEqualDeep(case.expected, tool.capabilities);
@@ -629,6 +661,31 @@ test "registry: rejects a tool that is weaker than its operations" {
         a: Unknown,
         b: Writes,
         pub const capabilities = .{ .read_only, .network };
+    }));
+}
+
+test "registry: rejects a tool that speaks for undeclared operations" {
+    const undeclared = "the tool tool has undeclared operations";
+    try expectMistake(undeclared, withInput(struct {
+        op: Unknown,
+        pub const capabilities = .{.read_only};
+    }));
+    try expectMistake(undeclared, withInput(struct {
+        op: Unknown,
+        pub const capabilities = .{ .read_only, .network };
+    }));
+    try expectMistake(undeclared, withInput(struct {
+        op: Unknown,
+        pub const capabilities = .{.mutating};
+    }));
+    // One member without a tag is enough.
+    try expectMistake(undeclared, withInput(struct {
+        op: union(enum) {
+            read,
+            purge,
+            pub const capabilities = .{ .read = .{.read_only} };
+        },
+        pub const capabilities = .{.read_only};
     }));
 }
 
@@ -685,6 +742,26 @@ test "registry: rejects capabilities that are not read" {
             pub const capabilities = .{.read_only};
         },
     }));
+}
+
+test "registry: capabilities that another command or tool reads are not read" {
+    const unread = "are not read here";
+    const reader: mcp.Tool = .{ .name = "a", .description = "", .Input = struct { op: Writes } };
+    const hiding: mcp.Tool = .{ .name = "b", .description = "", .Input = struct { op: Reads, inner: struct { op: Writes } } };
+    try testing.expectEqual(null, mistakeOf(.{ .name = "demo", .tools = &.{reader} }));
+    try expectMistake(unread, .{ .name = "demo", .tools = &.{hiding} });
+    try expectMistake(unread, .{ .name = "demo", .tools = &.{ reader, hiding } });
+    try expectMistake(unread, .{ .name = "demo", .tools = &.{ hiding, reader } });
+
+    // The same type as subcommands, as an operation, and as the value of a flag.
+    try expectMistake(unread, .{ .name = "demo", .Command = Writes, .tools = &.{hiding} });
+    try expectMistake(unread, .{ .name = "demo", .Command = struct { items: []const Writes }, .tools = &.{reader} });
+    try expectMistake(unread, withCommand(union(enum) { a: Writes, b: struct { items: []const Writes } }));
+    try testing.expectEqual(null, mistakeOf(.{ .name = "demo", .Command = Writes, .tools = &.{reader} }));
+
+    // Within one tool, the operations are known wherever they are.
+    const both = comptime of(withInput(struct { op: Writes, inner: struct { op: Writes } }));
+    try testing.expectEqualDeep(@as(?[]const Capability, &.{.mutating}), both.tools[0].capabilities);
 }
 
 test "registry: rejects names that a policy could not match" {
