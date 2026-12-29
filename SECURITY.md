@@ -11,7 +11,7 @@
 ## Reporting a vulnerability
 
 Please do not open a public issue, pull request, or discussion. Use
-[GitHub Private Vulnerability Reporting](https://github.com/William-BnCRocks/punch/security/advisories/new)
+[GitHub Private Vulnerability Reporting](https://github.com/BnCStudios/punch/security/advisories/new)
 and include:
 
 1. The module and function, for example `punch.json.parse`.
