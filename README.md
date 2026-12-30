@@ -19,7 +19,7 @@ Needs Zig 0.17.1 or newer.
 
 ## Install
 
-    zig fetch --save https://github.com/BnCStudios/punch/archive/refs/tags/v0.2.0.tar.gz
+    zig fetch --save https://github.com/BnCStudios/punch/archive/refs/tags/v0.3.0.tar.gz
 
 ```zig
 // build.zig

@@ -1,6 +1,6 @@
 .{
     .name = .punch,
-    .version = "0.2.1",
+    .version = "0.3.0",
     .fingerprint = 0x2ce17058685d3014,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
@@ -10,7 +10,10 @@
         "examples",
         "src",
         "tools",
+        "AGENTS.md",
         "LICENSE",
         "README.md",
+        "SECURITY.md",
+        ".gitattributes",
     },
 }
