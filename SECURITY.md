@@ -5,7 +5,7 @@
 | Version | Supported |
 | :--- | :--- |
 | `main` | Yes |
-| `0.2.0` | Yes |
+| `0.3.x` | Yes |
 | Older versions and commits | No |
 
 ## Reporting a vulnerability
